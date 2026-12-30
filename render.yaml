@@ -1,0 +1,29 @@
+# Render Blueprint for single-service OpsLedger deployment
+# Persistent disk keeps SQLite refund history intact across restarts.
+services:
+  - type: web
+    name: opsledger
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LLM_PROVIDER
+        value: auto
+      - key: GEMINI_MODEL
+        value: gemini-2.0-flash
+      - key: OPSL_DB_PATH
+        value: /data/opsledger.db
+      - key: RATE_LIMIT_REQUESTS_PER_MIN
+        value: "60"
+      - key: MAX_AGENT_STEPS
+        value: "6"
+      # Set GEMINI_API_KEY securely in the Render Dashboard (sync: false)
+      - key: GEMINI_API_KEY
+        sync: false
+    disk:
+      name: opsledger-data
+      mountPath: /data
+      sizeGB: 1

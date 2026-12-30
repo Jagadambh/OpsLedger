@@ -1,0 +1,490 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { api } from './api.js';
+import { Header } from './components/Header.jsx';
+import { MetricsBar } from './components/MetricsBar.jsx';
+import { PresetBar } from './components/PresetBar.jsx';
+import { ChatPanel } from './components/ChatPanel.jsx';
+import { ApprovalModal } from './components/ApprovalModal.jsx';
+import { DataTables } from './components/DataTables.jsx';
+import { TracePanel } from './components/TracePanel.jsx';
+import { PolicyModal } from './components/PolicyModal.jsx';
+
+export default function App() {
+  const [health, setHealth] = useState(null);
+  const [roleView, setRoleView] = useState('staff');
+  const [chaosMode, setChaosMode] = useState(false);
+  const [conversations, setConversations] = useState([]);
+  const [conversationId, setConversationId] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+
+  const [orders, setOrders] = useState([]);
+  const [refunds, setRefunds] = useState([]);
+  const [operations, setOperations] = useState([]);
+  const [pendingApprovals, setPendingApprovals] = useState([]);
+  const [metrics, setMetrics] = useState(null);
+  const [evalSummary, setEvalSummary] = useState(null);
+  const [policies, setPolicies] = useState([]);
+
+  const [activeTab, setActiveTab] = useState('data');
+  const [lastTrace, setLastTrace] = useState(null);
+  const [activeApproval, setActiveApproval] = useState(null);
+  const [modalApproval, setModalApproval] = useState(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+
+  const [showPoliciesModal, setShowPoliciesModal] = useState(false);
+  const [activePolicySection, setActivePolicySection] = useState(null);
+
+  const refreshData = useCallback(async () => {
+    try {
+      const [ord, ref, ops, pend, met, convs] = await Promise.all([
+        api.getOrders(),
+        api.getRefunds(),
+        api.getOperations(),
+        api.getPendingApprovals(),
+        api.getMetrics(),
+        api.getConversations(),
+      ]);
+      setOrders(ord.orders || []);
+      setRefunds(ref.refunds || []);
+      setOperations(ops.operations || []);
+      setPendingApprovals(pend.approvals || []);
+      setMetrics(met);
+      setConversations(convs.conversations || []);
+    } catch (err) {
+      setError(`Failed to refresh dashboard data: ${err.message}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const [h, p, ev] = await Promise.all([api.health(), api.getPolicies(), api.getLatestEvals()]);
+        setHealth(h);
+        setPolicies(p.documents || []);
+        setEvalSummary(ev);
+      } catch (err) {
+        setError(`Backend connection failed: ${err.message}`);
+      }
+      await refreshData();
+    })();
+  }, [refreshData]);
+
+  const startNewTicket = () => {
+    setConversationId(null);
+    setMessages([]);
+    setLastTrace(null);
+    setActiveApproval(null);
+    setModalApproval(null);
+    setError(null);
+  };
+
+  const openConversation = async (id) => {
+    try {
+      const conv = await api.getConversation(id);
+      setConversationId(conv.conversation_id);
+      setMessages(conv.messages || []);
+      setLastTrace(conv.last_trace || null);
+      const pending = (conv.messages || [])
+        .slice()
+        .reverse()
+        .find((m) => m.approval && m.approval.approval_id === conv.pending_approval_id);
+      setActiveApproval(pending ? pending.approval : null);
+      setError(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const sendMessage = async (text, forceChaosOverride) => {
+    const useChaos = typeof forceChaosOverride === 'boolean' ? forceChaosOverride : chaosMode;
+    setError(null);
+    setInput('');
+    setMessages((prev) => [...prev, { role: 'user', content: text }]);
+    setLoading(true);
+    try {
+      const res = await api.sendChat(text, conversationId, useChaos);
+      setConversationId(res.conversation_id);
+      setLastTrace(res.trace || null);
+      setActiveApproval(res.approval || null);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          content: res.reply,
+          status: res.status,
+          citations: res.citations || [],
+          eligibility: res.eligibility,
+          approval: res.approval,
+          injection_warnings: res.injection_warnings || [],
+          abstained: res.abstained,
+          escalated: res.escalated,
+          trace: res.trace,
+        },
+      ]);
+      await refreshData();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRunPreset = (prompt, enableChaos) => {
+    if (enableChaos) setChaosMode(true);
+    startNewTicket();
+    setTimeout(() => {
+      // Fresh conversation send
+      setMessages([{ role: 'user', content: prompt }]);
+      setLoading(true);
+      setError(null);
+      api
+        .sendChat(prompt, null, enableChaos || chaosMode)
+        .then(async (res) => {
+          setConversationId(res.conversation_id);
+          setLastTrace(res.trace || null);
+          setActiveApproval(res.approval || null);
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: 'assistant',
+              content: res.reply,
+              status: res.status,
+              citations: res.citations || [],
+              eligibility: res.eligibility,
+              approval: res.approval,
+              injection_warnings: res.injection_warnings || [],
+              abstained: res.abstained,
+              escalated: res.escalated,
+              trace: res.trace,
+            },
+          ]);
+          await refreshData();
+        })
+        .catch((err) => setError(err.message))
+        .finally(() => setLoading(false));
+    }, 0);
+  };
+
+  const handleApprovalDecision = async (decision, simulateRecovery) => {
+    if (!modalApproval) return;
+    setApprovalBusy(true);
+    setError(null);
+    try {
+      const res = await api.decideApproval({
+        approvalId: modalApproval.approval_id,
+        decision,
+        chaosMode,
+        simulateRetryRecovery: simulateRecovery,
+        expectedRefundPaise: modalApproval.expected_refund_paise,
+      });
+
+      const exec = res.execution;
+      if (decision === 'reject') {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'assistant',
+            content: res.message,
+            status: 'approval_rejected',
+            citations: [],
+          },
+        ]);
+        setActiveApproval(null);
+        setModalApproval(null);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'assistant',
+            content: exec.message,
+            status: exec.status,
+            citations: exec.policy_references || [],
+            execution: exec,
+            escalated: exec.escalation_required,
+          },
+        ]);
+        if (exec.status === 'completed' || exec.status === 'already_processed' || exec.status === 'rejected') {
+          setActiveApproval(null);
+        }
+        setModalApproval(null);
+      }
+      await refreshData();
+    } catch (err) {
+      setError(`Approval action failed: ${err.message}`);
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
+
+  const handleCiteClick = async (citation) => {
+    try {
+      const section = await api.getPolicySection(citation);
+      setActivePolicySection(section);
+      setShowPoliciesModal(true);
+    } catch (err) {
+      setError(`Could not load policy section ${citation}: ${err.message}`);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <Header
+        health={health}
+        chaosMode={chaosMode}
+        onToggleChaos={() => setChaosMode((v) => !v)}
+        onShowPolicies={() => {
+          setActivePolicySection(null);
+          setShowPoliciesModal(true);
+        }}
+        roleView={roleView}
+        onChangeRoleView={(next) => {
+          setRoleView(next);
+          if (next === 'staff' && pendingApprovals.length > 0) {
+            setActiveTab('queue');
+          }
+        }}
+        pendingCount={pendingApprovals.length}
+      />
+      {roleView === 'staff' && <MetricsBar metrics={metrics} evalSummary={evalSummary} />}
+
+      {error && (
+        <div className="alert alert-danger" style={{ margin: '8px 16px 0', display: 'flex', justifyContent: 'space-between' }}>
+          <span>{error}</span>
+          <button type="button" className="btn-secondary" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => setError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className={`workspace ${roleView === 'customer' ? 'customer-mode' : ''}`}>
+        {/* Left Sidebar */}
+        <aside className="sidebar">
+          <div className="sidebar-head">
+            <button type="button" className="btn-primary" onClick={startNewTicket}>
+              + New Support Ticket
+            </button>
+          </div>
+          <div className="sidebar-section-label">Conversation History</div>
+          <div className="conv-list">
+            {conversations.length === 0 ? (
+              <div style={{ fontSize: 11.5, color: '#64748b', padding: 8 }}>
+                No tickets yet. Start a chat or pick a preset scenario.
+              </div>
+            ) : (
+              conversations.map((c) => (
+                <button
+                  key={c.conversation_id}
+                  type="button"
+                  className={`conv-item ${c.conversation_id === conversationId ? 'active' : ''}`}
+                  onClick={() => openConversation(c.conversation_id)}
+                >
+                  <div className="conv-title">{c.title}</div>
+                  <div className="conv-meta">
+                    <span className="mono">{c.active_order_id || 'Policy'}</span>
+                    <span>· {c.message_count} msgs</span>
+                  </div>
+                </button>
+              ))
+            )}
+          </div>
+          <div className="sidebar-footer">
+            {roleView === 'staff' ? (
+              <>
+                <strong>Chaos Test Order IDs</strong>
+                <div className="chaos-id-box">
+                  ORD-CHAOS-503 → Temp 503<br />
+                  ORD-CHAOS-PARTIAL → Cancel + Timeout
+                </div>
+              </>
+            ) : (
+              <div style={{ fontSize: 11, lineHeight: 1.45 }}>
+                <strong>Customer Demo View</strong><br />
+                Requests go to the Ops Staff Queue for review. Switch to <em>Ops Staff View</em> to approve (demo toggle, no auth).
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Center Multi-Turn Chat */}
+        <main className="chat-column">
+          <PresetBar onRunPreset={handleRunPreset} disabled={loading} />
+          <ChatPanel
+            messages={messages}
+            loading={loading}
+            input={input}
+            onInputChange={setInput}
+            onSend={sendMessage}
+            onOpenApproval={(apr) => setModalApproval(apr)}
+            onCiteClick={handleCiteClick}
+            activePendingApprovalId={activeApproval?.approval_id}
+            roleView={roleView}
+            onSwitchToStaff={() => {
+              setRoleView('staff');
+              setActiveTab('queue');
+            }}
+          />
+        </main>
+
+        {/* Right Read-Only DB, Queue & Execution Trace Inspector (Ops Staff View) */}
+        {roleView === 'staff' && (
+          <section className="inspector">
+            <div className="tabs">
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'queue' ? 'active' : ''}`}
+                onClick={() => setActiveTab('queue')}
+              >
+                Queue ({pendingApprovals.length})
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'data' ? 'active' : ''}`}
+                onClick={() => setActiveTab('data')}
+              >
+                Orders &amp; Refunds
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'trace' ? 'active' : ''}`}
+                onClick={() => setActiveTab('trace')}
+              >
+                Trace
+              </button>
+              <button
+                type="button"
+                className={`tab-btn ${activeTab === 'evals' ? 'active' : ''}`}
+                onClick={() => setActiveTab('evals')}
+              >
+                Evals
+              </button>
+            </div>
+
+            <div className="tab-body">
+              {activeTab === 'queue' && (
+                <div>
+                  <div className="alert alert-info" style={{ marginTop: 0, marginBottom: 10 }}>
+                    Pending refund requests submitted from chat or <strong>Customer View</strong>.
+                    In production, only authenticated Ops Staff can approve these.
+                  </div>
+                  {pendingApprovals.length === 0 ? (
+                    <div style={{ color: '#64748b', fontSize: 12.5, padding: 12 }}>
+                      No pending approvals in queue. Submit an eligible refund request to populate this queue.
+                    </div>
+                  ) : (
+                    pendingApprovals.map((apr) => (
+                      <div key={apr.approval_id} className="trace-card">
+                        <h4>
+                          <span className="mono">{apr.order_id} · {apr.breakdown?.product_name}</span>
+                          <span className={`badge ${apr.breakdown?.refund_type === 'full' ? 'badge-full' : 'badge-partial'}`}>
+                            {apr.expected_refund_formatted}
+                          </span>
+                        </h4>
+                        <div style={{ fontSize: 11.5, color: '#475569', marginBottom: 8 }}>
+                          Approval ID: <code className="mono">{apr.approval_id}</code> · Reason: <strong>{apr.requested_reason}</strong><br />
+                          Operation: <code>{apr.operation}</code> · Deductions: <span className="mono">{apr.breakdown?.formatted_amounts?.total_deductions}</span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ fontSize: 11.5 }}
+                            onClick={() => openConversation(apr.conversation_id)}
+                          >
+                            Open Ticket
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            style={{ width: 'auto', fontSize: 11.5 }}
+                            onClick={() => setModalApproval(apr)}
+                          >
+                            Review &amp; Decide
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+              {activeTab === 'data' && (
+                <DataTables orders={orders} refunds={refunds} operations={operations} />
+              )}
+              {activeTab === 'trace' && (
+                <TracePanel trace={lastTrace} onCiteClick={handleCiteClick} />
+              )}
+              {activeTab === 'evals' && (
+                <div>
+                  {!evalSummary || !evalSummary.available ? (
+                    <div className="alert alert-info">
+                      Run <code>python -m backend.evals.runner</code> to generate live evaluation results.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="trace-card">
+                        <h4>
+                          <span>Evaluation Summary ({evalSummary.report.mode})</span>
+                          <span className="badge badge-full">
+                            {evalSummary.report.total_passed}/{evalSummary.report.total_cases} ({evalSummary.report.overall_pass_rate_pct}%)
+                          </span>
+                        </h4>
+                        <div style={{ fontSize: 11.5, color: '#475569' }}>
+                          Mandatory (15 core): <strong>{evalSummary.report.mandatory_passed}/{evalSummary.report.mandatory_cases} ({evalSummary.report.mandatory_pass_rate_pct}%)</strong>
+                          <br />
+                          Reference Date: <code>{evalSummary.report.reference_date}</code>
+                        </div>
+                      </div>
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead>
+                            <tr>
+                              <th>Group</th>
+                              <th>Core</th>
+                              <th>Full</th>
+                              <th>Rate</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {Object.entries(evalSummary.report.groups || {}).map(([grp, st]) => (
+                              <tr key={grp}>
+                                <td style={{ fontWeight: 600 }}>{grp}</td>
+                                <td className="mono">{st.mandatory_passed}/{st.mandatory_total}</td>
+                                <td className="mono">{st.passed}/{st.total}</td>
+                                <td className="mono" style={{ fontWeight: 700, color: st.pass_rate_pct === 100 ? '#047857' : '#b45309' }}>
+                                  {st.pass_rate_pct}%
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+      </div>
+
+      <ApprovalModal
+        approval={modalApproval}
+        chaosMode={chaosMode}
+        busy={approvalBusy}
+        onClose={() => setModalApproval(null)}
+        onConfirm={handleApprovalDecision}
+      />
+
+      {showPoliciesModal && (
+        <PolicyModal
+          policies={policies}
+          activeSection={activePolicySection}
+          onSelectSection={setActivePolicySection}
+          onClose={() => setShowPoliciesModal(false)}
+        />
+      )}
+    </div>
+  );
+}
