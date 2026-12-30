@@ -334,10 +334,6 @@ export default function App() {
             withdrawBusy={withdrawBusy}
             onCiteClick={handleCiteClick}
             roleView={roleView}
-            onSwitchToStaff={() => {
-              setRoleView('staff');
-              setActiveTab('queue');
-            }}
           />
         </main>
 

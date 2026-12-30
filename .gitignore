@@ -32,3 +32,6 @@ Thumbs.db
 
 # Evaluation temp files
 *.tmp
+
+# Local private notes (excluded from public GitHub repo)
+docs/interview_guide.md

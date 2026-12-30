@@ -71,7 +71,6 @@ export function ChatPanel({
   withdrawBusy = false,
   onCiteClick,
   roleView = 'staff',
-  onSwitchToStaff,
 }) {
   const endRef = useRef(null);
   useEffect(() => {
@@ -174,7 +173,6 @@ export function ChatPanel({
                     withdrawBusy={withdrawBusy}
                     onCiteClick={onCiteClick}
                     roleView={roleView}
-                    onSwitchToStaff={onSwitchToStaff}
                   />
                 )}
 

@@ -21,7 +21,6 @@ export function RefundBreakdownCard({
   withdrawBusy = false,
   onCiteClick,
   roleView = 'staff',
-  onSwitchToStaff,
 }) {
   if (!eligibility) return null;
   const f = eligibility.formatted_amounts || {};
@@ -192,11 +191,6 @@ export function RefundBreakdownCard({
                   onClick={() => onWithdrawApproval(approval)}
                 >
                   {withdrawBusy ? 'Withdrawing…' : 'Withdraw Refund Request'}
-                </button>
-              )}
-              {onSwitchToStaff && (
-                <button type="button" className="btn-secondary" style={{ fontSize: 11, padding: '4px 10px' }} onClick={onSwitchToStaff}>
-                  Open Ops Staff Queue →
                 </button>
               )}
             </div>
