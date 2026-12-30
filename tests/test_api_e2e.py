@@ -77,7 +77,9 @@ def test_full_multi_turn_approve_and_double_click_flow(api_client: TestClient):
     refunds = api_client.get("/api/refunds").json()
     assert refunds["count"] == 3
 
-    # Metrics recorded
+    # Metrics recorded separately for chat vs refund_execution
     met = api_client.get("/api/metrics").json()
     assert met["total_requests"] >= 2
+    assert met["chat_requests"] >= 2
+    assert met["refund_execution_requests"] >= 1
     assert met["p50_latency_ms"] is not None

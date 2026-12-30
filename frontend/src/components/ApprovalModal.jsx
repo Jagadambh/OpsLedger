@@ -7,6 +7,7 @@ export function ApprovalModal({ approval, chaosMode, busy, onClose, onConfirm })
   const elig = approval.breakdown || {};
   const f = elig.formatted_amounts || {};
   const isChaosOrder = elig.order_id === 'ORD-CHAOS-503' || elig.order_id === 'ORD-CHAOS-PARTIAL';
+  const isTerminal = ['executed', 'rejected', 'cancelled', 'expired', 'invalidated'].includes(approval.status);
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="approval-modal-title">
@@ -105,7 +106,7 @@ export function ApprovalModal({ approval, chaosMode, busy, onClose, onConfirm })
           <button
             type="button"
             className="btn-danger"
-            disabled={busy}
+            disabled={busy || isTerminal}
             onClick={() => onConfirm('reject', simulateRecovery)}
           >
             Reject
@@ -113,10 +114,14 @@ export function ApprovalModal({ approval, chaosMode, busy, onClose, onConfirm })
           <button
             type="button"
             className="btn-success"
-            disabled={busy}
+            disabled={busy || isTerminal}
             onClick={() => onConfirm('approve', simulateRecovery)}
           >
-            {busy ? 'Executing…' : `Approve & Execute (${f.final_refund})`}
+            {isTerminal
+              ? `Closed (${approval.status})`
+              : busy
+                ? 'Executing…'
+                : `Approve & Execute (${f.final_refund})`}
           </button>
         </div>
       </div>

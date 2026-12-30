@@ -11,6 +11,8 @@ import { PolicyModal } from './components/PolicyModal.jsx';
 
 export default function App() {
   const [health, setHealth] = useState(null);
+  const [sessionInfo, setSessionInfo] = useState(null);
+  const [lastProvider, setLastProvider] = useState('deterministic');
   const [roleView, setRoleView] = useState('staff');
   const [chaosMode, setChaosMode] = useState(false);
   const [conversations, setConversations] = useState([]);
@@ -23,6 +25,7 @@ export default function App() {
   const [orders, setOrders] = useState([]);
   const [refunds, setRefunds] = useState([]);
   const [operations, setOperations] = useState([]);
+  const [escalations, setEscalations] = useState([]);
   const [pendingApprovals, setPendingApprovals] = useState([]);
   const [metrics, setMetrics] = useState(null);
   const [evalSummary, setEvalSummary] = useState(null);
@@ -30,19 +33,20 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState('data');
   const [lastTrace, setLastTrace] = useState(null);
-  const [activeApproval, setActiveApproval] = useState(null);
   const [modalApproval, setModalApproval] = useState(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [withdrawBusy, setWithdrawBusy] = useState(false);
 
   const [showPoliciesModal, setShowPoliciesModal] = useState(false);
   const [activePolicySection, setActivePolicySection] = useState(null);
 
   const refreshData = useCallback(async () => {
     try {
-      const [ord, ref, ops, pend, met, convs] = await Promise.all([
+      const [ord, ref, ops, esc, pend, met, convs] = await Promise.all([
         api.getOrders(),
         api.getRefunds(),
         api.getOperations(),
+        api.getEscalations(),
         api.getPendingApprovals(),
         api.getMetrics(),
         api.getConversations(),
@@ -50,6 +54,7 @@ export default function App() {
       setOrders(ord.orders || []);
       setRefunds(ref.refunds || []);
       setOperations(ops.operations || []);
+      setEscalations(esc.escalations || []);
       setPendingApprovals(pend.approvals || []);
       setMetrics(met);
       setConversations(convs.conversations || []);
@@ -61,6 +66,9 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
+        // Initialize session cookie FIRST so all parallel reads share the exact same anonymous session!
+        const sess = await api.getSession();
+        setSessionInfo(sess);
         const [h, p, ev] = await Promise.all([api.health(), api.getPolicies(), api.getLatestEvals()]);
         setHealth(h);
         setPolicies(p.documents || []);
@@ -76,7 +84,6 @@ export default function App() {
     setConversationId(null);
     setMessages([]);
     setLastTrace(null);
-    setActiveApproval(null);
     setModalApproval(null);
     setError(null);
   };
@@ -87,18 +94,26 @@ export default function App() {
       setConversationId(conv.conversation_id);
       setMessages(conv.messages || []);
       setLastTrace(conv.last_trace || null);
-      const pending = (conv.messages || [])
-        .slice()
-        .reverse()
-        .find((m) => m.approval && m.approval.approval_id === conv.pending_approval_id);
-      setActiveApproval(pending ? pending.approval : null);
+      if (conv.last_trace?.provider) setLastProvider(conv.last_trace.provider);
       setError(null);
     } catch (err) {
       setError(err.message);
     }
   };
 
+  const syncConversationMessages = async (cid) => {
+    if (!cid) return;
+    try {
+      const conv = await api.getConversation(cid);
+      setMessages(conv.messages || []);
+      if (conv.last_trace) setLastTrace(conv.last_trace);
+    } catch {
+      // Ignore silent refresh errors
+    }
+  };
+
   const sendMessage = async (text, forceChaosOverride) => {
+    if (loading) return;
     const useChaos = typeof forceChaosOverride === 'boolean' ? forceChaosOverride : chaosMode;
     setError(null);
     setInput('');
@@ -108,22 +123,9 @@ export default function App() {
       const res = await api.sendChat(text, conversationId, useChaos);
       setConversationId(res.conversation_id);
       setLastTrace(res.trace || null);
-      setActiveApproval(res.approval || null);
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: res.reply,
-          status: res.status,
-          citations: res.citations || [],
-          eligibility: res.eligibility,
-          approval: res.approval,
-          injection_warnings: res.injection_warnings || [],
-          abstained: res.abstained,
-          escalated: res.escalated,
-          trace: res.trace,
-        },
-      ]);
+      setLastProvider(res.provider || 'deterministic');
+      // Reload synced messages from server so invalidated approvals update immediately!
+      await syncConversationMessages(res.conversation_id);
       await refreshData();
     } catch (err) {
       setError(err.message);
@@ -133,89 +135,96 @@ export default function App() {
   };
 
   const handleRunPreset = (prompt, enableChaos) => {
+    if (loading) return;
     if (enableChaos) setChaosMode(true);
-    startNewTicket();
-    setTimeout(() => {
-      // Fresh conversation send
-      setMessages([{ role: 'user', content: prompt }]);
-      setLoading(true);
-      setError(null);
-      api
-        .sendChat(prompt, null, enableChaos || chaosMode)
-        .then(async (res) => {
-          setConversationId(res.conversation_id);
-          setLastTrace(res.trace || null);
-          setActiveApproval(res.approval || null);
-          setMessages((prev) => [
-            ...prev,
-            {
-              role: 'assistant',
-              content: res.reply,
-              status: res.status,
-              citations: res.citations || [],
-              eligibility: res.eligibility,
-              approval: res.approval,
-              injection_warnings: res.injection_warnings || [],
-              abstained: res.abstained,
-              escalated: res.escalated,
-              trace: res.trace,
-            },
-          ]);
-          await refreshData();
-        })
-        .catch((err) => setError(err.message))
-        .finally(() => setLoading(false));
-    }, 0);
+    setConversationId(null);
+    setLastTrace(null);
+    setModalApproval(null);
+    setError(null);
+    setMessages([{ role: 'user', content: prompt }]);
+    setLoading(true);
+    api
+      .sendChat(prompt, null, enableChaos || chaosMode)
+      .then(async (res) => {
+        setConversationId(res.conversation_id);
+        setLastTrace(res.trace || null);
+        setLastProvider(res.provider || 'deterministic');
+        await syncConversationMessages(res.conversation_id);
+        await refreshData();
+      })
+      .catch((err) => setError(err.message))
+      .finally(() => setLoading(false));
   };
 
   const handleApprovalDecision = async (decision, simulateRecovery) => {
-    if (!modalApproval) return;
+    if (!modalApproval || approvalBusy) return;
     setApprovalBusy(true);
     setError(null);
+    const targetConvId = modalApproval.conversation_id || conversationId;
     try {
-      const res = await api.decideApproval({
+      await api.decideApproval({
         approvalId: modalApproval.approval_id,
         decision,
         chaosMode,
         simulateRetryRecovery: simulateRecovery,
         expectedRefundPaise: modalApproval.expected_refund_paise,
       });
-
-      const exec = res.execution;
-      if (decision === 'reject') {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: res.message,
-            status: 'approval_rejected',
-            citations: [],
-          },
-        ]);
-        setActiveApproval(null);
-        setModalApproval(null);
-      } else {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: exec.message,
-            status: exec.status,
-            citations: exec.policy_references || [],
-            execution: exec,
-            escalated: exec.escalation_required,
-          },
-        ]);
-        if (exec.status === 'completed' || exec.status === 'already_processed' || exec.status === 'rejected') {
-          setActiveApproval(null);
-        }
-        setModalApproval(null);
+      setModalApproval(null);
+      if (targetConvId) {
+        await syncConversationMessages(targetConvId);
+        if (!conversationId) setConversationId(targetConvId);
       }
       await refreshData();
     } catch (err) {
       setError(`Approval action failed: ${err.message}`);
+      setModalApproval(null);
+      if (targetConvId) await syncConversationMessages(targetConvId);
+      await refreshData();
     } finally {
       setApprovalBusy(false);
+    }
+  };
+
+  const handleWithdrawApproval = async (apr) => {
+    if (!apr || withdrawBusy || approvalBusy) return;
+    setWithdrawBusy(true);
+    setError(null);
+    const targetConvId = apr.conversation_id || conversationId;
+    try {
+      await api.withdrawApproval({
+        approvalId: apr.approval_id,
+        conversationId: targetConvId,
+        orderId: apr.order_id,
+        reason: 'Withdrawn via Withdraw Refund Request button',
+      });
+      if (modalApproval?.approval_id === apr.approval_id) {
+        setModalApproval(null);
+      }
+      if (targetConvId) {
+        await syncConversationMessages(targetConvId);
+      }
+      await refreshData();
+    } catch (err) {
+      setError(`Withdrawal failed: ${err.message}`);
+      if (targetConvId) await syncConversationMessages(targetConvId);
+      await refreshData();
+    } finally {
+      setWithdrawBusy(false);
+    }
+  };
+
+  const handleResetSession = async () => {
+    const confirmed = window.confirm(
+      'Reset ONLY your isolated demo session back to the 31 fresh seeded orders? Other visitors are completely unaffected.'
+    );
+    if (!confirmed) return;
+    try {
+      await api.resetSession();
+      startNewTicket();
+      setLastProvider('deterministic');
+      await refreshData();
+    } catch (err) {
+      setError(`Session reset failed: ${err.message}`);
     }
   };
 
@@ -233,12 +242,15 @@ export default function App() {
     <div className="app-shell">
       <Header
         health={health}
+        sessionInfo={sessionInfo}
+        lastProvider={lastProvider}
         chaosMode={chaosMode}
         onToggleChaos={() => setChaosMode((v) => !v)}
         onShowPolicies={() => {
           setActivePolicySection(null);
           setShowPoliciesModal(true);
         }}
+        onResetSession={handleResetSession}
         roleView={roleView}
         onChangeRoleView={(next) => {
           setRoleView(next);
@@ -251,7 +263,7 @@ export default function App() {
       {roleView === 'staff' && <MetricsBar metrics={metrics} evalSummary={evalSummary} />}
 
       {error && (
-        <div className="alert alert-danger" style={{ margin: '8px 16px 0', display: 'flex', justifyContent: 'space-between' }}>
+        <div className="alert alert-danger" style={{ margin: '8px 16px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span>{error}</span>
           <button type="button" className="btn-secondary" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => setError(null)}>
             Dismiss
@@ -267,11 +279,11 @@ export default function App() {
               + New Support Ticket
             </button>
           </div>
-          <div className="sidebar-section-label">Conversation History</div>
+          <div className="sidebar-section-label">Your Conversations</div>
           <div className="conv-list">
             {conversations.length === 0 ? (
               <div style={{ fontSize: 11.5, color: '#64748b', padding: 8 }}>
-                No tickets yet. Start a chat or pick a preset scenario.
+                No tickets yet in this session.
               </div>
             ) : (
               conversations.map((c) => (
@@ -302,7 +314,7 @@ export default function App() {
             ) : (
               <div style={{ fontSize: 11, lineHeight: 1.45 }}>
                 <strong>Customer Demo View</strong><br />
-                Requests go to the Ops Staff Queue for review. Switch to <em>Ops Staff View</em> to approve (demo toggle, no auth).
+                No login required. Requests go to your session&apos;s Ops Staff Queue. Switch views to review (demo toggle, not RBAC).
               </div>
             )}
           </div>
@@ -318,8 +330,9 @@ export default function App() {
             onInputChange={setInput}
             onSend={sendMessage}
             onOpenApproval={(apr) => setModalApproval(apr)}
+            onWithdrawApproval={handleWithdrawApproval}
+            withdrawBusy={withdrawBusy}
             onCiteClick={handleCiteClick}
-            activePendingApprovalId={activeApproval?.approval_id}
             roleView={roleView}
             onSwitchToStaff={() => {
               setRoleView('staff');
@@ -366,12 +379,12 @@ export default function App() {
               {activeTab === 'queue' && (
                 <div>
                   <div className="alert alert-info" style={{ marginTop: 0, marginBottom: 10 }}>
-                    Pending refund requests submitted from chat or <strong>Customer View</strong>.
-                    In production, only authenticated Ops Staff can approve these.
+                    Isolated queue for <strong>{sessionInfo?.session_label || 'your session'}</strong>.
+                    Other visitors cannot view, approve, or reset your records.
                   </div>
                   {pendingApprovals.length === 0 ? (
                     <div style={{ color: '#64748b', fontSize: 12.5, padding: 12 }}>
-                      No pending approvals in queue. Submit an eligible refund request to populate this queue.
+                      No pending approvals in your queue. Read-only status checks do not create approvals.
                     </div>
                   ) : (
                     pendingApprovals.map((apr) => (
@@ -383,10 +396,12 @@ export default function App() {
                           </span>
                         </h4>
                         <div style={{ fontSize: 11.5, color: '#475569', marginBottom: 8 }}>
-                          Approval ID: <code className="mono">{apr.approval_id}</code> · Reason: <strong>{apr.requested_reason}</strong><br />
-                          Operation: <code>{apr.operation}</code> · Deductions: <span className="mono">{apr.breakdown?.formatted_amounts?.total_deductions}</span>
+                          Approval: <code className="mono">{apr.approval_id}</code> ·{' '}
+                          Status: <strong>{apr.status}</strong><br />
+                          Operation: <code>{apr.operation}</code> · Deductions:{' '}
+                          <span className="mono">{apr.breakdown?.formatted_amounts?.total_deductions}</span>
                         </div>
-                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
                           <button
                             type="button"
                             className="btn-secondary"
@@ -397,11 +412,23 @@ export default function App() {
                           </button>
                           <button
                             type="button"
+                            className="btn-secondary"
+                            disabled={withdrawBusy}
+                            style={{ fontSize: 11.5, color: '#be123c', borderColor: '#fda4af' }}
+                            onClick={() => handleWithdrawApproval(apr)}
+                          >
+                            {withdrawBusy ? 'Withdrawing…' : 'Withdraw'}
+                          </button>
+                          <button
+                            type="button"
                             className="btn-primary"
+                            disabled={withdrawBusy}
                             style={{ width: 'auto', fontSize: 11.5 }}
                             onClick={() => setModalApproval(apr)}
                           >
-                            Review &amp; Decide
+                            {apr.status === 'pending_reconciliation' || apr.status === 'failed'
+                              ? 'Reconcile / Retry'
+                              : 'Review & Decide'}
                           </button>
                         </div>
                       </div>
@@ -410,7 +437,12 @@ export default function App() {
                 </div>
               )}
               {activeTab === 'data' && (
-                <DataTables orders={orders} refunds={refunds} operations={operations} />
+                <DataTables
+                  orders={orders}
+                  refunds={refunds}
+                  operations={operations}
+                  escalations={escalations}
+                />
               )}
               {activeTab === 'trace' && (
                 <TracePanel trace={lastTrace} onCiteClick={handleCiteClick} />

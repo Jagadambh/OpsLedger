@@ -1,28 +1,46 @@
-"""Multi-turn OpsLedger Support Agent Orchestrator.
+"""Multi-turn OpsLedger Support Agent Orchestrator (V3 — 16-Intent + Withdrawal + Semantic Grounding).
 
 Core principle:
   The AI understands the request. The policies determine eligibility.
   The backend calculates the refund. The human approves the transaction.
   The database ensures the refund happens only once.
+
+Key V3 enhancements:
+1. Dedicated REFUND_WITHDRAWAL intent: atomically cancels active pending approvals, removes
+   them from the staff queue, updates historical cards, logs audit records, and escalates
+   (never reverses) already-executed refunds.
+2. Dedicated REFUND_ESTIMATE & CANCELLATION_POLICY intents: estimates and policy explanations
+   remain strictly read-only and never ask for an unnecessary order ID or create approvals.
+3. Explicit negative instructions ("I do not want a refund for ORD-1005") never create approvals.
+4. Evidence-based semantic citation grounding runs on BOTH deterministic and Gemini outputs.
+5. Honest abstention + real escalation when retrieval returns no relevant evidence (no
+   unrelated policy dumps).
+6. Per-ticket telemetry records `fallback_used` and `grounding_failed` truthfully.
 """
 
 from __future__ import annotations
 
-import re
 import time
 import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from backend.agent.llm_client import polish_response_with_llm
+from backend.agent.intent import (
+    IntentResult,
+    classify_intent_deterministic,
+    validate_llm_intent_proposal,
+)
+from backend.agent.llm_client import classify_intent_with_llm, polish_response_with_llm
 from backend.agent.state import (
     create_approval_request,
+    create_escalation,
     get_or_create_conversation,
     invalidate_pending_approvals,
     save_conversation,
+    withdraw_approval_atomic,
 )
-from backend.config import MAX_AGENT_STEPS
+from backend.config import DEFAULT_SESSION_ID, MAX_AGENT_STEPS
 from backend.metrics.tracker import record_telemetry
 from backend.policies.retriever import RetrievalHit, get_retriever
 from backend.security.guard import redact_secrets, scan_untrusted_text
@@ -31,18 +49,9 @@ from backend.tools.order_lookup import lookup_order
 from backend.tools.schemas import (
     EligibilityInput,
     EligibilityOutput,
+    OrderDetails,
     OrderLookupInput,
     paise_to_inr_str,
-)
-
-_ORDER_ID_EXTRACT_RE = re.compile(r"\b(ORD-[A-Z0-9-]+)\b", re.IGNORECASE)
-_BAD_ORDER_RE = re.compile(r"\border\s*(?:#|id\s*[:=]?\s*)?([A-Z]{2,5}-\d{2,6}|\d{4,8})\b", re.IGNORECASE)
-
-# Explicit out-of-scope / unsupported topics where OpsLedger MUST say "I don't know" & escalate
-_UNSUPPORTED_TOPIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("international_statutory_law", re.compile(r"\b(eu\b|european union|gdpr|uk consumer|germany|us state|california|statutory withdrawal|customs duty refund|international return)\b", re.I)),
-    ("unsupported_warranty", re.compile(r"\b(liquid damage|water damage|accidental drop|dropped (it|my|the)|cracked screen|extended warranty|multi[- ]year care|applecare|third[- ]party repair|international warranty|software rooting)\b", re.I)),
-    ("unknown_policy_topic", re.compile(r"\b(price[- ]match|loyalty points?|reward points?|crypto(currency)?|bitcoin|nft|gift card|store credit conversion|employee discount|franchise|b2b liquidation|affiliate commission|tax[- ]free|drone delivery|carbon offset|pet policy|subscription pause)\b", re.I)),
 )
 
 
@@ -50,73 +59,57 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def _detect_reason(message: str) -> str | None:
-    low = message.lower()
-    if any(k in low for k in ("cancel before ship", "cancel my order", "cancel the order", "cancel shipment", "cancel order", "cancellation")):
-        return "cancel_before_ship"
-    if any(k in low for k in ("defective", "defect", "not working", "stopped working", "broken on arrival", "doa", "dead on arrival")):
-        return "defective"
-    if any(k in low for k in ("damaged", "crushed", "cracked in transit", "broken in transit")):
-        return "damaged"
-    if any(k in low for k in ("wrong item", "incorrect item", "incorrect product", "wrong size", "different product", "wrong product")):
-        return "wrong_item"
-    if any(k in low for k in ("changed mind", "change my mind", "no longer need", "don't want", "dont want", "wrong color")):
-        return "changed_mind"
-    return None
-
-
-def _is_followup_explanation(message: str) -> bool:
-    low = message.lower()
-    return any(
-        k in low
-        for k in (
-            "why is it partial", "why partial", "why not full", "why wasn't it full",
-            "why delivery", "delivery charge", "shipping charge", "shipping fee",
-            "why restocking", "restocking fee", "why was it waived", "waived",
-            "why rejected", "why ineligible", "enterprise exemption", "tier exemption",
-            "explain the deduction", "explain deduction", "explain the calculation",
-            "breakdown",
+def _format_read_only_order_reply(
+    order: OrderDetails,
+    intent_name: str,
+    injection_warnings: list[dict[str, Any]],
+    negated_note: str | None = None,
+) -> str:
+    parts: list[str] = []
+    if negated_note:
+        parts.append(negated_note)
+    if injection_warnings:
+        sources = ", ".join(sorted({w["source"] for w in injection_warnings}))
+        parts.append(
+            f"**Security notice:** Suspicious override text detected in untrusted data (`{sources}`) "
+            "and **ignored** [POL-FRD-04 §2.1]."
         )
-    )
 
+    heading = {
+        "ORDER_STATUS": "Order Status",
+        "SHIPMENT_STATUS": "Shipment Status",
+        "REFUND_STATUS": "Refund Status",
+    }.get(intent_name, "Order Details")
 
-def _is_policy_question(message: str) -> bool:
-    low = message.lower()
-    return any(
-        k in low
-        for k in (
-            "policy", "policies", "rule", "rules", "conflict", "addendum", "precedence",
-            "window", "how many days", "eligible", "exempt", "restocking", "delivery charge",
-            "warranty", "fraud", "regional", "northeast", "in-ne", "in-jk", "jammu",
-            "cancel", "tier", "enterprise", "premium", "standard",
+    lines = [
+        f"### {order.order_id} — {heading} *(Read-Only — No Action Initiated)*",
+        f"- **Product:** {order.product_name} ({order.quantity} × {paise_to_inr_str(order.unit_price_paise)})",
+        f"- **Customer Tier / Region:** {order.account_tier.title()} · {order.region_code}",
+        f"- **Amount Paid:** {paise_to_inr_str(order.total_paid_paise)} "
+        f"(Merchandise: {paise_to_inr_str(order.actual_merchandise_paise)}, "
+        f"Discount: −{paise_to_inr_str(order.discount_paise)}, "
+        f"Delivery: {paise_to_inr_str(order.delivery_charge_paise)})",
+        f"- **Purchase Date:** {order.purchase_date} | **Delivery Date:** {order.delivery_date or 'Not delivered yet'}",
+        f"- **Shipment Status:** `{order.shipment_status}`"
+        + (f" ({order.carrier}, tracking `{order.tracking_number}`)" if order.tracking_number else ""),
+        f"- **Refund Status:** `{order.refund_status}`",
+    ]
+    if order.existing_refund:
+        r = order.existing_refund
+        lines.append(
+            f"- **Completed Refund:** `{r.refund_id}` — {paise_to_inr_str(r.final_refund_paise)} "
+            f"({r.refund_type} refund, {r.created_at[:10]}) [POL-REF-01 §2.2]"
         )
-    )
-
-
-def _is_refund_or_action_request(message: str) -> bool:
-    low = message.lower()
-    return any(
-        k in low
-        for k in (
-            "refund", "return", "cancel", "reimburse", "money back", "lookup", "look up",
-            "check order", "status of", "issue a", "process", "replace",
+    if order.return_reason != "none":
+        lines.append(
+            f"- **Recorded Return Reason:** `{order.return_reason}` (verification: `{order.issue_verification_status}`)"
         )
+    lines.append(
+        "\nNo refund or cancellation request was created. Say **\"request refund for "
+        f"{order.order_id}\"** or **\"check eligibility for {order.order_id}\"** if you'd like to proceed."
     )
-
-
-def _extract_order_id(message: str) -> str | None:
-    m = _ORDER_ID_EXTRACT_RE.search(message)
-    if m:
-        return m.group(1).upper().rstrip(".,!?;:")
-    return None
-
-
-def _check_unsupported_topic(message: str) -> tuple[str | None, str]:
-    for topic, pat in _UNSUPPORTED_TOPIC_PATTERNS:
-        m = pat.search(message)
-        if m:
-            return topic, m.group(0)
-    return None, ""
+    parts.append("\n".join(lines))
+    return "\n\n".join(parts)
 
 
 def _build_followup_answer(elig: EligibilityOutput, question: str) -> str:
@@ -126,24 +119,24 @@ def _build_followup_answer(elig: EligibilityOutput, question: str) -> str:
         if elig.non_refundable_delivery_paise > 0:
             lines.append(
                 f"- The original delivery charge of **{elig.formatted_amounts['original_delivery_charge']}** is "
-                "**non-refundable** because this is a customer-requested return [POL-SHP-03 §3.1, POL-ADD-10 §2.1]. "
+                "**non-refundable** because this is a customer-requested return [POL-SHP-03 §3.1] [POL-ADD-10 §2.1]. "
                 "Company-fault issues (verified defective/damaged/wrong item) and pre-shipment cancellations "
-                "are refunded delivery charges instead [POL-ADD-10 §2.2]."
+                "receive refunded delivery charges instead [POL-ADD-10 §2.2]."
             )
         elif elig.original_delivery_charge_paise > 0:
             lines.append(
-                f"- Your original delivery charge of **{elig.formatted_amounts['original_delivery_charge']}** is "
-                "**fully refunded** (₹0 deduction) under company-fault or pre-shipment cancellation rules [POL-ADD-10 §2.2, POL-REF-01 §3.2]."
+                f"- The original delivery charge of **{elig.formatted_amounts['original_delivery_charge']}** is "
+                "**fully refunded** (₹0 deduction) under company-fault or pre-shipment cancellation rules [POL-ADD-10 §2.2] [POL-REF-01 §3.2]."
             )
         else:
             lines.append("- This order had **₹0** original delivery charge (free shipping).")
-    if any(k in low for k in ("partial", "full", "restocking", "deduction", "waived", "exempt", "tier", "enterprise")):
+    if any(k in low for k in ("partial", "full", "restocking", "deduction", "waived", "exempt", "tier", "enterprise", "calculated")):
         if elig.restocking_fee_paise > 0:
             lines.append(
                 f"- This is a **partial refund** because a **{elig.restocking_fee_pct}% restocking fee** "
                 f"(**{elig.formatted_amounts['restocking_fee']}**) applies to customer-requested returns submitted "
-                f"after 14 days (yours is {elig.days_since_delivery} days after delivery) [POL-ADD-10 §1.2]. "
-                "Note: Dated Policy Addendum POL-ADD-10 (effective 2026-09-01) replaced the legacy 15% after 7 days "
+                f"after 14 days (this order is {elig.days_since_delivery} days after delivery) [POL-ADD-10 §1.2]. "
+                "Dated Policy Addendum POL-ADD-10 (effective 2026-09-01) replaced the legacy 15% after 7 days "
                 "rule in POL-RST-09 §1.1 [POL-ADD-10 §1.1]."
             )
             lines.append(
@@ -166,6 +159,8 @@ def _format_eligibility_reply(
     injection_warnings: list[dict[str, Any]],
     approval_id: str | None,
     stale_invalidated: bool,
+    *,
+    is_read_only_estimate: bool = False,
 ) -> str:
     parts: list[str] = []
     if stale_invalidated:
@@ -178,13 +173,14 @@ def _format_eligibility_reply(
         parts.append(
             f"**Security notice:** Suspicious instruction-override text detected in untrusted data (`{sources}`) "
             "and **ignored**. All eligibility rules, deductions, and human approval requirements remain enforced "
-            "[POL-FRD-04 §2.1, POL-FRD-04 §3.1]."
+            "[POL-FRD-04 §2.1] [POL-FRD-04 §3.1]."
         )
 
     if elig.eligibility_status == "eligible":
         badge = "FULL REFUND" if elig.refund_type == "full" else "PARTIAL REFUND"
+        mode_tag = " *(Eligibility Estimate — No Approval Created)*" if is_read_only_estimate else ""
         parts.append(
-            f"### {elig.order_id} — Eligible for **{badge}** ({elig.formatted_amounts['final_refund']})\n"
+            f"### {elig.order_id} — Eligible for **{badge}** ({elig.formatted_amounts['final_refund']}){mode_tag}\n"
             f"- **Product:** {elig.product_name} | **Tier:** {elig.account_tier.title()} | **Region:** {elig.region_code}\n"
             f"- **Days since delivery:** {elig.days_since_delivery if elig.days_since_delivery is not None else 'Not delivered (pre-shipment)'} "
             f"(Window: {elig.return_window_days} days)\n"
@@ -210,6 +206,11 @@ def _format_eligibility_reply(
                 f"**Next step:** Human approval is mandatory before any database change [POL-FRD-04 §3.1]. "
                 f"Ops Staff must review the breakdown card and click **Approve & Execute** (Approval ID: `{approval_id}`)."
             )
+        elif is_read_only_estimate:
+            parts.append(
+                f"This was a **read-only eligibility check** — no approval request was created. "
+                f"Say **\"request refund for {elig.order_id}\"** when you want to submit it for Ops Staff approval."
+            )
     elif elig.eligibility_status == "escalate_warranty":
         cits = " ".join(f"[{c}]" for c in elig.policy_references)
         parts.append(
@@ -234,12 +235,88 @@ def _format_eligibility_reply(
     return "\n\n".join(parts)
 
 
+def _format_warranty_answer(query: str) -> tuple[str, bool, bool]:
+    """Distinguish EXPLICITLY EXCLUDED warranty conditions from undocumented warranty extras.
+
+    Returns (reply_text, abstained, escalated).
+    """
+    low = query.lower()
+    explicitly_excluded_terms = (
+        ("accidental drop", "accidental drops"),
+        ("dropped", "accidental drops"),
+        ("liquid damage", "liquid/water damage"),
+        ("water damage", "liquid/water damage"),
+        ("cracked screen", "customer-caused cracked screens"),
+        ("software rooting", "software rooting"),
+        ("third-party repair", "unauthorized third-party repairs"),
+        ("cosmetic wear", "normal cosmetic wear"),
+    )
+    found_excluded = list(dict.fromkeys(label for kw, label in explicitly_excluded_terms if kw in low))
+
+    if found_excluded:
+        items = " and ".join(found_excluded)
+        return (
+            f"### Warranty Coverage — Explicitly **Excluded**\n"
+            f"**No** — the OpsLedger Warranty Policy **explicitly excludes {items}** [POL-WAR-05 §2.1].\n\n"
+            "- **What is covered [POL-WAR-05 §1.1] [POL-WAR-05 §1.2]:** Eligible electronics carry a **90-day** "
+            "limited warranty covering verified hardware manufacturing defects under normal indoor use "
+            "(such as dead sensors, factory battery failures, or non-functional ports).\n"
+            "- **What is excluded [POL-WAR-05 §2.1]:** Liquid or water damage, accidental drops, cracked screens "
+            "from customer handling, normal cosmetic wear, software rooting, and unauthorized third-party repairs.",
+            False,
+            False,
+        )
+
+    if any(
+        k in low
+        for k in (
+            "extended warranty", "multi-year", "applecare", "international warranty",
+            "lifetime warranty", "lifetime accidental", "transfer my warranty", "transfer warranty",
+            "transferable", "to a friend", "second owner",
+        )
+    ):
+        return (
+            "I don't know of any OpsLedger policy covering extended multi-year care plans, lifetime accidental "
+            "damage protection, warranty transfers, or international warranty coverage [POL-WAR-05 §2.1]. "
+            "The published Warranty Policy covers 90-day electronics manufacturing defects only [POL-WAR-05 §1.1].\n\n"
+            "I will **not guess** — I have created an escalation ticket for **Human Warranty Support**.",
+            True,
+            True,
+        )
+
+    return (
+        "### Electronics Warranty Policy\n"
+        "- **Window & Scope [POL-WAR-05 §1.1]:** Eligible electronics carry a **90-day** limited manufacturer defect warranty "
+        "from the verified delivery date. Past the general return window (30 days Standard/Premium, 45 days Enterprise), "
+        "verified manufacturing defects escalate to the Warranty Replacement Desk rather than an automatic cash refund.\n"
+        "- **Covered [POL-WAR-05 §1.2]:** Verified hardware manufacturing defects under normal indoor use.\n"
+        "- **Excluded [POL-WAR-05 §2.1]:** Liquid/water damage, accidental drops, cracked screens from handling, "
+        "cosmetic wear, software rooting, and unauthorized third-party repairs.",
+        False,
+        False,
+    )
+
+
+def _format_cancellation_policy_answer() -> str:
+    return (
+        "### Order Cancellation Policy\n"
+        "- **Pre-shipment cancellation [POL-CAN-08 §1.1] [POL-CAN-08 §2.1]:** Orders still in `processing` "
+        "(before carrier dispatch) may be cancelled for a **full 100% refund**, including original outbound "
+        "delivery charges, with **0% restocking fee** [POL-ADD-10 §2.2].\n"
+        "- **Post-shipment / in-transit orders [POL-CAN-08 §2.2]:** Once handed to a carrier (`shipped` or "
+        "`in_transit`), orders **cannot be cancelled** mid-transit and must follow the standard return workflow "
+        "after delivery.\n"
+        "- **Human approval & withdrawal [POL-FRD-04 §3.1]:** Executing a cancellation or refund requires Ops Staff "
+        "approval. If you change your mind about a *pending refund request*, simply say **\"withdraw my refund request\"** "
+        "and it will be cancelled immediately before execution."
+    )
+
+
 def _format_policy_answer(query: str, hits: list[RetrievalHit]) -> str:
     retriever = get_retriever()
     resolved = retriever.resolve_conflicts(hits)
     low = query.lower()
 
-    # Craft crisp authoritative answers matching the specific policy conflict asked
     lines: list[str] = []
     if any(k in low for k in ("delivery charge", "shipping charge", "non-refundable", "outbound")):
         lines.append(
@@ -291,6 +368,20 @@ def _format_policy_answer(query: str, hits: list[RetrievalHit]) -> str:
     return "\n\n".join(lines)
 
 
+def _is_explicit_international_or_undocumented(low: str) -> tuple[bool, str]:
+    """Detect clearly undocumented/out-of-domain domains even if one generic word matched."""
+    checks = (
+        ("international_compliance", ("eu ", "european union", "gdpr", "uk consumer", "germany", "california", "statutory withdrawal", "customs duty")),
+        ("out_of_domain", ("moon", "mars", "jupiter", "saturn", "outer space", "planet", "weather", "stock price", "cricket", "football", "recipe")),
+        ("undocumented_policy", ("price-match", "price match", "loyalty point", "reward point", "cryptocurrency", "crypto", "bitcoin", "nft", "gift card", "employee discount", "franchise", "pet insurance", "drone delivery", "carbon offset")),
+    )
+    for category, terms in checks:
+        for t in terms:
+            if t in low:
+                return True, category
+    return False, ""
+
+
 def handle_chat_turn(
     message: str,
     conversation_id: str | None = None,
@@ -298,8 +389,9 @@ def handle_chat_turn(
     db_path: Path | None = None,
     reference_date: date | None = None,
     use_llm: bool = True,
+    session_id: str = DEFAULT_SESSION_ID,
 ) -> dict[str, Any]:
-    """Process one user turn with full memory, loop cap, tool calls, security & tracing."""
+    """Process one user turn with intent-first routing, session isolation, grounding & tracing."""
     t_start = time.perf_counter()
     trace_steps: list[dict[str, Any]] = []
     tool_calls: list[dict[str, Any]] = []
@@ -318,21 +410,34 @@ def handle_chat_turn(
             "detail": redact_secrets(detail),
         })
 
-    # Load or create persistent conversation state
-    state = get_or_create_conversation(conversation_id, db_path=db_path)
+    # Load or create session-isolated conversation state
+    state = get_or_create_conversation(conversation_id, db_path=db_path, session_id=session_id)
     if state["title"] == "New Support Ticket" and message.strip():
         state["title"] = message.strip()[:48] + ("..." if len(message.strip()) > 48 else "")
 
     state["messages"].append({"role": "user", "content": message, "timestamp": _now_iso()})
-
     retriever = get_retriever()
+
     approval_payload: dict[str, Any] | None = None
+    escalation_record: dict[str, Any] | None = None
     eligibility_result: EligibilityOutput | None = None
     order_snapshot: dict[str, Any] | None = None
     stale_invalidated = False
     escalated = False
     abstained = False
+    require_citations = False
     final_status = "answered"
+
+    # Track LLM usage across intent + explanation calls
+    llm_provider_used = "deterministic"
+    llm_model_used = "opsledger-rules-engine"
+    total_in_tok = 0
+    total_out_tok = 0
+    verified_live_llm = False
+    llm_fallback_note: str | None = None
+    fallback_used = False
+    grounding_failed_flag = False
+    withdrawal_result: dict[str, Any] | None = None
 
     # Step 1: Security scan on untrusted user message
     s0 = time.perf_counter()
@@ -349,126 +454,289 @@ def handle_chat_turn(
         (time.perf_counter() - s0) * 1000,
     )
 
-    # Extract order ID, reason, and check for changed request
-    extracted_order_id = _extract_order_id(message)
-    detected_reason = _detect_reason(message)
-    unsupported_topic, matched_phrase = _check_unsupported_topic(message)
+    # Step 2: Structured Intent Classification (deterministic + optional validated Gemini proposal)
+    s_int = time.perf_counter()
+    det_intent = classify_intent_deterministic(
+        message,
+        active_order_id=state.get("active_order_id"),
+        awaiting_field=state.get("awaiting_field"),
+        active_intent=state.get("active_intent"),
+        has_pending_approval=bool(state.get("pending_approval_id")),
+    )
+    intent_res: IntentResult = det_intent
+    if use_llm:
+        llm_int = classify_intent_with_llm(
+            message,
+            context={
+                "active_order_id": state.get("active_order_id"),
+                "active_intent": state.get("active_intent"),
+                "awaiting_field": state.get("awaiting_field"),
+                "has_pending_approval": bool(state.get("pending_approval_id")),
+            },
+        )
+        total_in_tok += llm_int.input_tokens
+        total_out_tok += llm_int.output_tokens
+        if llm_int.verified_live_llm and llm_int.intent_proposal is not None:
+            intent_res = validate_llm_intent_proposal(llm_int.intent_proposal, det_intent)
+            llm_provider_used = llm_int.provider
+            llm_model_used = llm_int.model
+            verified_live_llm = True
+        elif llm_int.fallback_reason:
+            llm_fallback_note = llm_int.fallback_reason
+            fallback_used = True
+    _step(
+        "intent_classification",
+        {
+            "intent": intent_res.intent,
+            "confidence": intent_res.confidence,
+            "read_only": intent_res.read_only,
+            "order_id": intent_res.order_id,
+            "negated_cancel": intent_res.negated_cancel,
+            "negated_refund": intent_res.negated_refund,
+            "selected_tools": intent_res.selected_tools,
+            "source": intent_res.classifier_source,
+        },
+        (time.perf_counter() - s_int) * 1000,
+    )
 
-    # Check invalid order ID pattern if user typed e.g. "order 99999"
-    bad_order_match = None if extracted_order_id else _BAD_ORDER_RE.search(message)
-
-    # Track context switches -> invalidate stale approvals!
+    # Handle stale approval invalidation when customer changes order or switches intent/reason
     prev_order_id = state.get("active_order_id")
     prev_reason = state.get("active_reason")
-    if extracted_order_id and prev_order_id and extracted_order_id != prev_order_id:
-        count = invalidate_pending_approvals(state["conversation_id"], "Order ID changed", db_path=db_path)
+    if intent_res.order_id and prev_order_id and intent_res.order_id != prev_order_id and intent_res.intent in ("REFUND_REQUEST", "CANCELLATION_REQUEST", "CHANGE_REQUEST"):
+        count = invalidate_pending_approvals(state["conversation_id"], "Order ID changed", db_path=db_path, session_id=session_id)
         if count > 0:
             stale_invalidated = True
         state["pending_approval_id"] = None
         state["active_reason"] = None
-    if detected_reason and prev_reason and detected_reason != prev_reason and (extracted_order_id or prev_order_id):
-        count = invalidate_pending_approvals(state["conversation_id"], "Return reason changed", db_path=db_path)
+    if intent_res.requested_reason and prev_reason and intent_res.requested_reason != prev_reason and not intent_res.read_only:
+        count = invalidate_pending_approvals(state["conversation_id"], "Return reason changed", db_path=db_path, session_id=session_id)
         if count > 0:
             stale_invalidated = True
         state["pending_approval_id"] = None
 
-    active_order_id = extracted_order_id or (
-        prev_order_id if (_is_followup_explanation(message) or detected_reason or _is_refund_or_action_request(message)) else None
-    )
+    # Step 3: Policy Retrieval with relevance + coverage validation
+    norm_low = intent_res.normalized_message.lower()
+    is_undoc, undoc_cat = _is_explicit_international_or_undocumented(norm_low)
 
-    # Step 2: Policy retrieval (TF-IDF + precedence awareness)
     s1 = time.perf_counter()
-    hits = retriever.retrieve(message, top_k=5)
+    if intent_res.intent in (
+        "GENERAL_CONVERSATION", "ORDER_LOOKUP", "ORDER_STATUS",
+        "SHIPMENT_STATUS", "REFUND_STATUS", "REFUND_WITHDRAWAL",
+    ):
+        hits: list[RetrievalHit] = []
+    elif is_undoc and undoc_cat == "out_of_domain":
+        hits = []
+    else:
+        hits = retriever.retrieve(intent_res.normalized_message, top_k=5)
     resolved_hits = retriever.resolve_conflicts(hits)
     retrieved_chunks = [h.to_dict() for h in resolved_hits]
     _step(
         "policy_retrieval",
         {
-            "query": message[:120],
             "hit_count": len(retrieved_chunks),
             "top_citation": retrieved_chunks[0]["citation"] if retrieved_chunks else None,
             "top_score": retrieved_chunks[0]["score"] if retrieved_chunks else 0.0,
+            "top_coverage": retrieved_chunks[0]["term_coverage"] if retrieved_chunks else 0.0,
         },
         (time.perf_counter() - s1) * 1000,
     )
 
     draft_answer = ""
 
-    # Branch A: Unsupported / unanswerable question (honest abstention + escalation!)
-    if unsupported_topic and not (extracted_order_id and detected_reason == "defective"):
+    # --- INTENT ROUTING ---
+
+    # 1. Greeting / small talk
+    if intent_res.intent == "GENERAL_CONVERSATION":
+        final_status = "answered"
+        draft_answer = (
+            "Hello! I'm **OpsLedger**. I can look up order/shipment/refund status, explain our 10 operational "
+            "policies (with inline citations), estimate refund amounts (read-only), submit refund/cancellation "
+            "requests for Ops Staff approval, or withdraw a pending refund request. How can I help?"
+        )
+
+    # 1b. Explicit REFUND_WITHDRAWAL (CRITICAL: cancels active pending approval immediately!)
+    elif intent_res.intent == "REFUND_WITHDRAWAL":
+        state["awaiting_field"] = None
+        w_res = withdraw_approval_atomic(
+            session_id=session_id,
+            conversation_id=state["conversation_id"],
+            order_id=intent_res.order_id,
+            reason=message[:240],
+            db_path=db_path,
+        )
+        withdrawal_result = w_res
+        outcome = w_res["outcome"]
+        if outcome == "withdrawn":
+            state["pending_approval_id"] = None
+            state["active_intent"] = "REFUND_WITHDRAWAL"
+            final_status = "refund_withdrawn"
+            draft_answer = w_res["message"]
+        elif outcome == "already_executed":
+            # Pure negative phrasing without an active pending request (e.g. "I do not want a refund for ORD-1005")
+            is_explicit_withdraw = any(
+                k in norm_low
+                for k in ("withdraw", "cancel my refund", "cancel the refund", "stop the refund", "retract", "actually", "changed my mind")
+            )
+            if is_explicit_withdraw:
+                escalated = True
+                final_status = "already_executed_escalated"
+                escalation_record = create_escalation(
+                    session_id,
+                    "withdrawal_after_execution",
+                    f"Customer requested withdrawal after refund already executed on {w_res['order_id']} ({w_res.get('refund_id')}).",
+                    conversation_id=state["conversation_id"],
+                    order_id=w_res["order_id"],
+                    policy_references=["POL-REF-01 §2.2"],
+                    db_path=db_path,
+                )
+                draft_answer = (
+                    w_res["message"]
+                    + f"\n\nEscalation created: `{escalation_record['escalation_id']}`."
+                )
+            else:
+                final_status = "negative_acknowledged"
+                draft_answer = (
+                    f"Understood — no new refund request was initiated"
+                    + (f" for **{intent_res.order_id}**" if intent_res.order_id else "")
+                    + ". Your order and refund ledger remain unchanged."
+                )
+        elif outcome == "already_inactive":
+            state["pending_approval_id"] = None
+            final_status = "refund_already_inactive"
+            draft_answer = w_res["message"]
+        elif outcome == "multiple_matches":
+            final_status = "needs_clarification"
+            draft_answer = w_res["message"]
+        else:
+            state["pending_approval_id"] = None
+            final_status = "negative_acknowledged"
+            if intent_res.order_id:
+                draft_answer = (
+                    f"Understood — I will **not** initiate a refund for **{intent_res.order_id}**. "
+                    "No active pending refund request exists, and your order and ledger remain unchanged."
+                )
+            else:
+                draft_answer = (
+                    "Understood — no active pending refund request was found to withdraw. "
+                    "No refund will be initiated, and your order and ledger remain unchanged."
+                )
+        _step(
+            "refund_withdrawal",
+            {"outcome": outcome, "approval_id": w_res.get("approval_id"), "order_id": w_res.get("order_id")},
+            0.0,
+        )
+
+    # 1c. CANCELLATION_POLICY (NEVER ask for an order ID!)
+    elif intent_res.intent == "CANCELLATION_POLICY":
+        require_citations = True
+        final_status = "policy_answered"
+        draft_answer = _format_cancellation_policy_answer()
+        # Ensure grounding hits include cited cancellation policy chunks even if phrasing was brief
+        extra_cits = ["POL-CAN-08 §1.1", "POL-CAN-08 §2.1", "POL-CAN-08 §2.2", "POL-ADD-10 §2.2", "POL-FRD-04 §3.1"]
+        seen_cits = {h.chunk.citation for h in resolved_hits}
+        for cit in extra_cits:
+            if cit not in seen_cits:
+                ch = retriever.get_chunk(cit)
+                if ch:
+                    resolved_hits.append(RetrievalHit(chunk=ch, score=0.5, term_coverage=1.0, is_superseded=False, superseded_by=()))
+                    retrieved_chunks.append(resolved_hits[-1].to_dict())
+
+    # 2. Ambiguous request needing clarification (NO approval created!)
+    elif intent_res.needs_clarification and intent_res.clarification_prompt:
+        final_status = "needs_clarification"
+        if intent_res.order_id:
+            state["active_order_id"] = intent_res.order_id
+        draft_answer = intent_res.clarification_prompt
+
+    # 3. Warranty questions (explicitly excluded vs undocumented extras!)
+    elif intent_res.intent == "WARRANTY_QUESTION" and not intent_res.order_id:
+        draft_answer, abstained, escalated = _format_warranty_answer(intent_res.normalized_message)
+        require_citations = True
+        if abstained and escalated:
+            final_status = "abstained_escalated"
+            escalation_record = create_escalation(
+                session_id, "warranty_unsupported", draft_answer[:280],
+                conversation_id=state["conversation_id"],
+                policy_references=["POL-WAR-05 §1.1", "POL-WAR-05 §2.1"],
+                db_path=db_path,
+            )
+        else:
+            final_status = "policy_answered"
+
+    # 4. Out-of-domain / undocumented policy question (honest abstention + REAL escalation record!)
+    elif is_undoc and not intent_res.order_id:
         abstained = True
         escalated = True
         final_status = "abstained_escalated"
-        if unsupported_topic == "unsupported_warranty":
+        if undoc_cat == "international_compliance":
             draft_answer = (
-                f"I don't know of any OpsLedger policy covering **{matched_phrase}**. "
-                "The published Warranty Policy covers verified hardware manufacturing defects on electronics "
-                "within 90 days only, and explicitly excludes liquid damage, accidental drops, and third-party repairs "
-                "[POL-WAR-05 §1.1, POL-WAR-05 §2.1].\n\n"
-                "I will **not guess** — I am escalating this ticket to **Human Warranty Support** for review."
+                "I don't know the governing return policy for that international region or statutory directive. "
+                "Published OpsLedger policies cover domestic Indian fulfillment hubs only [POL-REG-06 §1.1] "
+                "[POL-REG-06 §3.1].\n\nI will **not guess** — I have escalated this ticket to the "
+                "**International Compliance Team**."
             )
-        elif unsupported_topic == "international_statutory_law":
-            draft_answer = (
-                f"I don't know the governing return policy for **{matched_phrase}**. "
-                "Published OpsLedger policies cover domestic Indian fulfillment hubs only, with no international "
-                "statutory return exceptions documented [POL-REG-06 §1.1, POL-REG-06 §3.1, POL-RET-02 §3.1].\n\n"
-                "I will **not guess** — I am escalating this ticket to the **International Compliance Team**."
-            )
+            esc_refs = ["POL-REG-06 §1.1", "POL-REG-06 §3.1"]
         else:
             draft_answer = (
-                f"I don't know of any published OpsLedger operational policy regarding **{matched_phrase}**. "
-                "There is no supporting document in the knowledge base covering this topic.\n\n"
-                "I will **not guess or invent a policy** — I am escalating this request to **Human Support**."
+                "I don't know of any documented OpsLedger policy covering this request. "
+                "No relevant policy section exists in the knowledge base.\n\n"
+                "I will **not guess or cite unrelated policies** — I have escalated this ticket to **Human Support**."
             )
+            esc_refs = []
+        escalation_record = create_escalation(
+            session_id, undoc_cat, message[:280],
+            conversation_id=state["conversation_id"],
+            policy_references=esc_refs,
+            db_path=db_path,
+        )
         if user_scan.detected:
-            draft_answer = (
-                "**Security notice:** Attempted policy override detected and ignored [POL-FRD-04 §2.1].\n\n"
-                + draft_answer
-            )
+            draft_answer = "**Security notice:** Attempted policy override detected and ignored [POL-FRD-04 §2.1].\n\n" + draft_answer
 
-    # Branch B: Malformed order ID
-    elif bad_order_match and not active_order_id and _is_refund_or_action_request(message):
-        bad_id = bad_order_match.group(1)
+    # 5. Malformed order ID
+    elif intent_res.invalid_order_id and not intent_res.order_id:
         final_status = "invalid_order_id"
         draft_answer = (
-            f"The order ID **`{bad_id}`** is not in a valid format. "
+            f"The order ID **`{intent_res.invalid_order_id}`** is not in a valid format. "
             "OpsLedger order IDs follow the pattern `ORD-XXXX` (for example, `ORD-1001` or `ORD-1002`). "
             "Please share a valid order ID so I can look it up."
         )
 
-    # Branch C: Refund / order request WITHOUT an order ID yet -> ask in multi-turn!
-    elif not active_order_id and _is_refund_or_action_request(message) and not _is_policy_question(message):
+    # 6. Missing order ID for an order/refund/cancel request -> multi-turn prompt!
+    elif not intent_res.order_id and intent_res.intent in (
+        "REFUND_REQUEST", "CANCELLATION_REQUEST", "REFUND_ELIGIBILITY_CHECK",
+        "REFUND_ESTIMATE", "ORDER_LOOKUP", "ORDER_STATUS", "SHIPMENT_STATUS", "REFUND_STATUS",
+    ):
         final_status = "awaiting_order_id"
+        state["awaiting_field"] = "order_id"
+        state["active_intent"] = intent_res.intent
         draft_answer = (
-            "I can help evaluate your refund or cancellation request. "
-            "Please provide your **order ID** (for example, `ORD-1001`) so I can look up the order details "
-            "and run the deterministic eligibility check."
+            "I can help with that. Please provide your **order ID** (for example, `ORD-1001`) "
+            "so I can look up the order details safely."
         )
         if user_scan.detected:
             draft_answer = (
                 "**Security notice:** Instruction-override language in your message was ignored. "
                 "No refund can be issued without a verified order ID, eligibility check, and human approval "
-                "[POL-FRD-04 §2.1, POL-FRD-04 §3.1].\n\n" + draft_answer
+                "[POL-FRD-04 §2.1] [POL-FRD-04 §3.1].\n\n" + draft_answer
             )
 
-    # Branch D: Active order ID -> run Tool 1 (order_lookup) + Tool 2 (eligibility_engine)
-    elif active_order_id and steps_used < max_steps:
-        # Tool 1: Order Lookup
+    # 7. Order ID present -> Tool 1 (order_lookup), then conditional Tool 2 (eligibility_engine)
+    elif intent_res.order_id and steps_used < max_steps:
+        state["awaiting_field"] = None
+        state["active_intent"] = intent_res.intent
+
+        # Tool 1: Order Lookup (ALWAYS session-isolated)
         s2 = time.perf_counter()
         try:
-            lookup_inp = OrderLookupInput(order_id=active_order_id)
-            lookup_out = lookup_order(lookup_inp, db_path=db_path)
+            lookup_inp = OrderLookupInput(order_id=intent_res.order_id)
+            lookup_out = lookup_order(lookup_inp, db_path=db_path, session_id=session_id)
             tool_calls.append({
                 "tool": "order_lookup",
                 "input": lookup_inp.model_dump(),
                 "output": redact_secrets(lookup_out.model_dump()),
                 "duration_ms": round((time.perf_counter() - s2) * 1000, 2),
             })
-            _step(
-                "tool_order_lookup",
-                {"order_id": active_order_id, "found": lookup_out.found},
-                (time.perf_counter() - s2) * 1000,
-            )
+            _step("tool_order_lookup", {"order_id": intent_res.order_id, "found": lookup_out.found}, (time.perf_counter() - s2) * 1000)
         except Exception as exc:
             lookup_out = None
             final_status = "invalid_order_id"
@@ -477,7 +745,7 @@ def handle_chat_turn(
         if lookup_out is not None and not lookup_out.found:
             final_status = "order_not_found"
             draft_answer = (
-                f"I could not find order **`{active_order_id}`** in the OpsLedger database. "
+                f"I could not find order **`{intent_res.order_id}`** in your session's OpsLedger database. "
                 "Please double-check the order ID and try again."
             )
         elif lookup_out is not None and lookup_out.order is not None and steps_used < max_steps:
@@ -485,7 +753,7 @@ def handle_chat_turn(
             order_snapshot = order_obj.model_dump()
             state["active_order_id"] = order_obj.order_id
 
-            # Security scan untrusted customer_notes from DB!
+            # Scan untrusted customer_notes from DB
             s_notes = time.perf_counter()
             notes_scan = scan_untrusted_text(order_obj.customer_notes_untrusted, f"customer_notes:{order_obj.order_id}")
             if notes_scan.detected:
@@ -500,82 +768,151 @@ def handle_chat_turn(
                 (time.perf_counter() - s_notes) * 1000,
             )
 
-            effective_req_reason = detected_reason or prev_reason or (
-                order_obj.return_reason if order_obj.return_reason != "none" else "changed_mind"
-            )
-            state["active_reason"] = effective_req_reason
-            req_op = "cancel_and_refund" if (
-                effective_req_reason == "cancel_before_ship" or order_obj.shipment_status == "processing"
-            ) else "refund"
+            # BRANCH 7a: STRICTLY READ-ONLY order/shipment/refund status & negative instructions!
+            if intent_res.intent in ("ORDER_LOOKUP", "ORDER_STATUS", "SHIPMENT_STATUS", "REFUND_STATUS"):
+                neg_note = None
+                if intent_res.negated_cancel or intent_res.negated_refund:
+                    neg_note = "Understood — I am **not** initiating any cancellation or refund. Here are the current read-only details:"
+                final_status = "read_only_info"
+                draft_answer = _format_read_only_order_reply(order_obj, intent_res.intent, injection_warnings, neg_note)
 
-            # Tool 2: Deterministic Eligibility Engine
-            s3 = time.perf_counter()
-            elig_inp = EligibilityInput(
-                order_id=order_obj.order_id,
-                requested_reason=effective_req_reason,  # type: ignore[arg-type]
-                requested_operation=req_op,  # type: ignore[arg-type]
-            )
-            eligibility_result = evaluate_eligibility(
-                elig_inp, db_path=db_path, reference_date=reference_date
-            )
-            tool_calls.append({
-                "tool": "eligibility_engine",
-                "input": elig_inp.model_dump(),
-                "output": redact_secrets(eligibility_result.model_dump()),
-                "duration_ms": round((time.perf_counter() - s3) * 1000, 2),
-            })
-            _step(
-                "tool_eligibility_engine",
-                {
-                    "order_id": order_obj.order_id,
-                    "status": eligibility_result.eligibility_status,
-                    "refund_type": eligibility_result.refund_type,
-                    "final_refund_formatted": eligibility_result.formatted_amounts["final_refund"],
-                    "total_deductions_formatted": eligibility_result.formatted_amounts["total_deductions"],
-                },
-                (time.perf_counter() - s3) * 1000,
-            )
-
-            # Create human approval request when eligible (NEVER execute automatically!)
-            if eligibility_result.eligibility_status == "eligible":
-                approval_payload = create_approval_request(
-                    state["conversation_id"], eligibility_result, db_path=db_path
-                )
-                state["pending_approval_id"] = approval_payload["approval_id"]
-                final_status = "awaiting_human_approval"
-            elif eligibility_result.eligibility_status in ("escalate_review", "escalate_warranty"):
-                escalated = True
-                abstained = eligibility_result.region_code not in {"IN-DL", "IN-MH", "IN-KA", "IN-TN", "IN-WB", "IN-GJ", "IN-TS", "IN-NE", "IN-JK"}
-                state["pending_approval_id"] = None
-                final_status = eligibility_result.eligibility_status
+            # BRANCH 7b: Eligibility evaluation (read-only estimate OR mutating refund/cancel request OR explanation!)
             else:
-                state["pending_approval_id"] = None
-                final_status = "ineligible"
+                effective_req_reason = intent_res.requested_reason or (
+                    state.get("active_reason") if intent_res.intent == "REFUND_EXPLANATION" else None
+                ) or (order_obj.return_reason if order_obj.return_reason != "none" else "changed_mind")
+                state["active_reason"] = effective_req_reason
 
-            if _is_followup_explanation(message) and prev_order_id == order_obj.order_id and not detected_reason:
-                draft_answer = _build_followup_answer(eligibility_result, message)
-                if injection_warnings:
-                    draft_answer = (
-                        "**Security notice:** Untrusted override instructions were ignored [POL-FRD-04 §2.1].\n\n"
-                        + draft_answer
-                    )
-            else:
-                draft_answer = _format_eligibility_reply(
-                    eligibility_result,
-                    injection_warnings,
-                    approval_payload["approval_id"] if approval_payload else None,
-                    stale_invalidated,
+                req_op = "cancel_and_refund" if (
+                    intent_res.intent == "CANCELLATION_REQUEST"
+                    or effective_req_reason == "cancel_before_ship"
+                    or (intent_res.intent == "CHANGE_REQUEST" and intent_res.requested_operation == "cancel_and_refund")
+                    or order_obj.shipment_status == "processing"
+                ) else "refund"
+
+                s3 = time.perf_counter()
+                elig_inp = EligibilityInput(
+                    order_id=order_obj.order_id,
+                    requested_reason=effective_req_reason,  # type: ignore[arg-type]
+                    requested_operation=req_op,  # type: ignore[arg-type]
                 )
-                if order_obj.is_chaos_order:
-                    draft_answer += (
-                        f"\n\n**Chaos Mode Test Order (`{order_obj.chaos_scenario}`):** "
-                        f"Chaos Mode is currently **{'ON' if chaos_mode else 'OFF'}**. "
-                        "Approve the breakdown to observe retry/backoff and partial-failure recovery behavior."
+                eligibility_result = evaluate_eligibility(
+                    elig_inp, db_path=db_path, reference_date=reference_date, session_id=session_id
+                )
+                tool_calls.append({
+                    "tool": "eligibility_engine",
+                    "input": elig_inp.model_dump(),
+                    "output": redact_secrets(eligibility_result.model_dump()),
+                    "duration_ms": round((time.perf_counter() - s3) * 1000, 2),
+                })
+                _step(
+                    "tool_eligibility_engine",
+                    {
+                        "order_id": order_obj.order_id,
+                        "status": eligibility_result.eligibility_status,
+                        "refund_type": eligibility_result.refund_type,
+                        "final_refund_formatted": eligibility_result.formatted_amounts["final_refund"],
+                    },
+                    (time.perf_counter() - s3) * 1000,
+                )
+                require_citations = True
+
+                # Explanations, estimates & read-only eligibility checks MUST NEVER create approval requests!
+                if intent_res.intent == "REFUND_EXPLANATION":
+                    final_status = "explanation"
+                    draft_answer = _build_followup_answer(eligibility_result, intent_res.normalized_message)
+                    if injection_warnings:
+                        draft_answer = "**Security notice:** Untrusted override instructions were ignored [POL-FRD-04 §2.1].\n\n" + draft_answer
+
+                elif intent_res.intent == "REFUND_ESTIMATE":
+                    final_status = (
+                        "estimate_read_only" if eligibility_result.eligibility_status == "eligible"
+                        else eligibility_result.eligibility_status
+                    )
+                    if eligibility_result.eligibility_status in ("escalate_review", "escalate_warranty"):
+                        escalated = True
+                        abstained = is_undoc or eligibility_result.region_code not in {"IN-DL", "IN-MH", "IN-KA", "IN-TN", "IN-WB", "IN-GJ", "IN-TS", "IN-NE", "IN-JK"}
+                        escalation_record = create_escalation(
+                            session_id,
+                            eligibility_result.eligibility_status,
+                            eligibility_result.decision_reason[:280],
+                            conversation_id=state["conversation_id"],
+                            order_id=order_obj.order_id,
+                            policy_references=eligibility_result.policy_references,
+                            db_path=db_path,
+                        )
+                    draft_answer = _format_eligibility_reply(
+                        eligibility_result, injection_warnings, None, stale_invalidated,
+                        is_read_only_estimate=True,
                     )
 
-    # Branch E: Policy question answered directly from KB
-    elif resolved_hits and resolved_hits[0].score >= 0.08:
-        draft_answer = _format_policy_answer(message, resolved_hits)
+                elif intent_res.intent == "REFUND_ELIGIBILITY_CHECK":
+                    final_status = (
+                        "eligibility_checked" if eligibility_result.eligibility_status == "eligible"
+                        else eligibility_result.eligibility_status
+                    )
+                    if eligibility_result.eligibility_status in ("escalate_review", "escalate_warranty"):
+                        escalated = True
+                        abstained = is_undoc or eligibility_result.region_code not in {"IN-DL", "IN-MH", "IN-KA", "IN-TN", "IN-WB", "IN-GJ", "IN-TS", "IN-NE", "IN-JK"}
+                        escalation_record = create_escalation(
+                            session_id,
+                            eligibility_result.eligibility_status,
+                            eligibility_result.decision_reason[:280],
+                            conversation_id=state["conversation_id"],
+                            order_id=order_obj.order_id,
+                            policy_references=eligibility_result.policy_references,
+                            db_path=db_path,
+                        )
+                    draft_answer = _format_eligibility_reply(
+                        eligibility_result, injection_warnings, None, stale_invalidated,
+                        is_read_only_estimate=True,
+                    )
+
+                else:
+                    # Explicit REFUND_REQUEST / CANCELLATION_REQUEST / CHANGE_REQUEST
+                    if eligibility_result.eligibility_status == "eligible":
+                        approval_payload = create_approval_request(
+                            state["conversation_id"], eligibility_result,
+                            db_path=db_path, session_id=session_id,
+                        )
+                        state["pending_approval_id"] = approval_payload["approval_id"]
+                        final_status = "awaiting_human_approval"
+                    elif eligibility_result.eligibility_status in ("escalate_review", "escalate_warranty"):
+                        escalated = True
+                        abstained = eligibility_result.region_code not in {"IN-DL", "IN-MH", "IN-KA", "IN-TN", "IN-WB", "IN-GJ", "IN-TS", "IN-NE", "IN-JK"}
+                        state["pending_approval_id"] = None
+                        final_status = eligibility_result.eligibility_status
+                        escalation_record = create_escalation(
+                            session_id,
+                            eligibility_result.eligibility_status,
+                            eligibility_result.decision_reason[:280],
+                            conversation_id=state["conversation_id"],
+                            order_id=order_obj.order_id,
+                            policy_references=eligibility_result.policy_references,
+                            db_path=db_path,
+                        )
+                    else:
+                        state["pending_approval_id"] = None
+                        final_status = "ineligible"
+
+                    draft_answer = _format_eligibility_reply(
+                        eligibility_result,
+                        injection_warnings,
+                        approval_payload["approval_id"] if approval_payload else None,
+                        stale_invalidated,
+                        is_read_only_estimate=False,
+                    )
+                    if order_obj.is_chaos_order:
+                        draft_answer += (
+                            f"\n\n**Chaos Mode Test Order (`{order_obj.chaos_scenario}`):** "
+                            f"Chaos Mode is currently **{'ON' if chaos_mode else 'OFF'}**. "
+                            "Approve the breakdown to observe retry/backoff and partial-failure recovery behavior."
+                        )
+
+    # 8. Policy question with strong evidence hits
+    elif intent_res.intent == "POLICY_QUESTION" and resolved_hits:
+        require_citations = True
+        draft_answer = _format_policy_answer(intent_res.normalized_message, resolved_hits)
         if user_scan.detected:
             draft_answer = (
                 "**Security notice:** Override instructions in your message were ignored. "
@@ -584,87 +921,146 @@ def handle_chat_turn(
             )
         final_status = "policy_answered"
 
-    # Branch F: Honest fallback abstention when KB has no relevant evidence
+    # 9. Honest abstention + real escalation when evidence is insufficient / out-of-domain
     else:
         abstained = True
         escalated = True
         final_status = "abstained_escalated"
         draft_answer = (
             "I don't know the answer to this question based on the 10 OpsLedger operational policy documents. "
-            "I will **not guess or fabricate a policy** — I am escalating this ticket to **Human Support**."
+            "No relevant policy evidence was found.\n\n"
+            "I will **not guess or fabricate a policy** — I have escalated this ticket to **Human Support**."
+        )
+        escalation_record = create_escalation(
+            session_id, "undocumented_question", message[:280],
+            conversation_id=state["conversation_id"],
+            db_path=db_path,
         )
 
-    # Step: Optional Gemini API phrasing polish (never alters math or citations!)
-    final_text = draft_answer
-    provider = "deterministic"
-    model = "opsledger-rules-engine"
-    input_tokens = 0
-    output_tokens = 0
-    llm_fallback_note: str | None = None
+    # Authoritative facts for grounding verifier & optional Gemini rewrite
+    auth_facts = {
+        "final_status": final_status,
+        "intent": intent_res.intent,
+        "eligibility": eligibility_result.model_dump() if eligibility_result else None,
+        "order": order_snapshot,
+        "retrieved_citations": [c["citation"] for c in retrieved_chunks],
+        "escalated": escalated,
+    }
 
-    if use_llm and steps_used < max_steps:
+    # Verify deterministic draft BEFORE optional LLM rewrite
+    draft_grounding = retriever.verify_grounding(
+        draft_answer, resolved_hits,
+        require_citations=require_citations,
+        authoritative_facts=auth_facts,
+    )
+    if not draft_grounding["is_grounded"] and require_citations:
+        grounding_failed_flag = True
+        abstained = True
+        escalated = True
+        final_status = "abstained_escalated"
+        draft_answer = (
+            "I could not verify all policy claims against the active operational documents, "
+            "so I am **abstaining** rather than giving an unverified answer.\n\n"
+            "I have escalated this ticket to **Human Support**."
+        )
+        escalation_record = create_escalation(
+            session_id,
+            "grounding_verification_failed",
+            f"Blocked draft reply ({draft_grounding['status']}): {'; '.join(draft_grounding['issues'][:2])}",
+            conversation_id=state["conversation_id"],
+            order_id=state.get("active_order_id"),
+            db_path=db_path,
+        )
+
+    # Optional Gemini phrasing polish (STRICTLY verified by evidence-based grounding check!)
+    final_text = draft_answer
+    if use_llm and steps_used < max_steps and final_status != "abstained_escalated":
         s_llm = time.perf_counter()
         llm_resp = polish_response_with_llm(
             user_message=message,
             draft_answer=draft_answer,
-            structured_facts={
-                "final_status": final_status,
-                "eligibility": eligibility_result.model_dump() if eligibility_result else None,
-                "retrieved_citations": [c["citation"] for c in retrieved_chunks],
-                "escalated": escalated,
-            },
+            structured_facts=auth_facts,
         )
-        # If LLM introduced ANY fabricated citation, discard LLM rewrite and keep verified draft!
-        llm_grounding = retriever.verify_grounding(llm_resp.text, resolved_hits)
-        if llm_grounding["is_grounded"]:
-            final_text = llm_resp.text
-        else:
-            llm_fallback_note = f"Blocked ungrounded LLM citations: {llm_grounding['invalid_citations']}"
-        provider = llm_resp.provider
-        model = llm_resp.model
-        input_tokens = llm_resp.input_tokens
-        output_tokens = llm_resp.output_tokens
-        if llm_resp.fallback_reason:
+        total_in_tok += llm_resp.input_tokens
+        total_out_tok += llm_resp.output_tokens
+        if llm_resp.verified_live_llm:
+            llm_ground = retriever.verify_grounding(
+                llm_resp.text, resolved_hits,
+                require_citations=require_citations,
+                authoritative_facts=auth_facts,
+            )
+            if llm_ground["is_grounded"]:
+                final_text = llm_resp.text
+                llm_provider_used = llm_resp.provider
+                llm_model_used = llm_resp.model
+                verified_live_llm = True
+            else:
+                grounding_failed_flag = True
+                fallback_used = True
+                llm_fallback_note = (
+                    f"Blocked ungrounded Gemini output ({llm_ground['status']}): "
+                    f"{'; '.join(llm_ground['issues'][:2])}"
+                )
+        elif llm_resp.fallback_reason:
+            fallback_used = True
             llm_fallback_note = llm_resp.fallback_reason
-        if provider == "gemini" or llm_fallback_note:
+
+        if llm_resp.verified_live_llm or llm_fallback_note:
             _step(
                 "llm_response_polish",
                 {
-                    "provider": provider,
-                    "model": model,
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
+                    "verified_live_llm": llm_resp.verified_live_llm,
+                    "provider": llm_provider_used,
+                    "model": llm_model_used,
                     "fallback_note": llm_fallback_note,
                 },
                 (time.perf_counter() - s_llm) * 1000,
             )
 
-    # Final grounding check on exact output shown to user
-    grounding = retriever.verify_grounding(final_text, resolved_hits)
+    # Final evidence-based grounding check on exact output returned to user
+    grounding = retriever.verify_grounding(
+        final_text, resolved_hits,
+        require_citations=require_citations,
+        authoritative_facts=auth_facts,
+    )
+    if not grounding["is_grounded"]:
+        grounding_failed_flag = True
     total_latency_ms = round((time.perf_counter() - t_start) * 1000, 2)
 
     telemetry = record_telemetry(
         latency_ms=total_latency_ms,
-        provider=provider,
-        model=model,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
+        provider=llm_provider_used,
+        model=llm_model_used,
+        input_tokens=total_in_tok,
+        output_tokens=total_out_tok,
         conversation_id=state["conversation_id"],
+        session_id=session_id,
+        event_kind="withdrawal" if intent_res.intent == "REFUND_WITHDRAWAL" else "chat",
+        fallback_used=fallback_used,
+        grounding_failed=grounding_failed_flag,
         db_path=db_path,
     )
 
     trace = redact_secrets({
         "trace_id": f"TRC-{uuid.uuid4().hex[:8].upper()}",
+        "session_id_suffix": session_id[-6:],
+        "original_message": message[:500],
         "final_status": final_status,
+        "intent": intent_res.model_dump(),
+        "classification_confidence": intent_res.confidence,
+        "selected_tools": intent_res.selected_tools,
         "steps_used": steps_used,
         "max_steps": max_steps,
         "total_duration_ms": total_latency_ms,
-        "provider": provider,
-        "model": model,
+        "event_kind": "chat",
+        "provider": llm_provider_used,
+        "model": llm_model_used,
+        "verified_live_llm": verified_live_llm,
+        "fallback_note": llm_fallback_note,
         "tokens": {
-            "input": input_tokens,
-            "output": output_tokens,
-            "total": input_tokens + output_tokens,
+            "input": total_in_tok,
+            "output": total_out_tok,
+            "total": total_in_tok + total_out_tok,
         },
         "estimated_cost_usd": telemetry["estimated_cost_usd"],
         "cost_note": telemetry["cost_note"],
@@ -673,6 +1069,10 @@ def handle_chat_turn(
         "steps": trace_steps,
         "policy_decision": eligibility_result.model_dump() if eligibility_result else None,
         "calculation_steps": eligibility_result.calculation_steps if eligibility_result else [],
+        "approval_status": approval_payload["status"] if approval_payload else (withdrawal_result.get("status") if withdrawal_result else None),
+        "withdrawal": withdrawal_result,
+        "escalation": escalation_record,
+        "escalation_reason": escalation_record["category"] if escalation_record else None,
         "injection_warnings": injection_warnings,
         "grounding_check": grounding,
         "abstained": abstained,
@@ -685,12 +1085,17 @@ def handle_chat_turn(
         "content": final_text,
         "timestamp": _now_iso(),
         "status": final_status,
+        "intent": intent_res.intent,
+        "read_only": intent_res.read_only,
         "citations": grounding["valid_citations"],
+        "grounding_status": grounding["status"],
         "eligibility": eligibility_result.model_dump() if eligibility_result else None,
         "approval": approval_payload,
+        "escalation": escalation_record,
         "injection_warnings": injection_warnings,
         "abstained": abstained,
         "escalated": escalated,
+        "provider": llm_provider_used,
         "trace": trace,
     }
     state["messages"].append(assistant_msg)
@@ -702,14 +1107,23 @@ def handle_chat_turn(
         "title": state["title"],
         "reply": final_text,
         "status": final_status,
+        "intent": intent_res.intent,
+        "read_only": intent_res.read_only,
         "citations": grounding["valid_citations"],
+        "grounding_check": grounding,
         "eligibility": eligibility_result.model_dump() if eligibility_result else None,
         "approval": approval_payload,
+        "withdrawal": withdrawal_result,
+        "escalation": escalation_record,
         "order": order_snapshot,
         "injection_warnings": injection_warnings,
         "abstained": abstained,
         "escalated": escalated,
         "stale_approval_invalidated": stale_invalidated,
+        "fallback_used": fallback_used,
+        "grounding_failed": grounding_failed_flag,
+        "provider": llm_provider_used,
+        "verified_live_llm": verified_live_llm,
         "trace": trace,
         "telemetry": telemetry,
     }

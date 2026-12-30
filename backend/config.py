@@ -1,4 +1,4 @@
-"""Central configuration for OpsLedger.
+"""Central configuration for OpsLedger V3.
 
 All environment-driven settings live here. No secrets are hardcoded.
 Business policy constants live here too so they stay synchronized with
@@ -35,16 +35,30 @@ def get_reference_date() -> date:
     return date.today()
 
 
-# LLM Configuration
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
+# LLM Configuration (gemini-2.0-flash is retired; default to active gemini-3.5-flash-lite)
+def get_gemini_api_key() -> str:
+    return os.getenv("GEMINI_API_KEY", "").strip()
 
-# Documented pricing assumption (USD per 1M tokens) for Gemini 2.0 Flash
-GEMINI_INPUT_PRICE_PER_1M = float(os.getenv("GEMINI_INPUT_PRICE_PER_1M", "0.10"))
-GEMINI_OUTPUT_PRICE_PER_1M = float(os.getenv("GEMINI_OUTPUT_PRICE_PER_1M", "0.40"))
 
-# Server & Security
+def get_gemini_model() -> str:
+    return os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+
+
+def get_llm_provider() -> str:
+    return os.getenv("LLM_PROVIDER", "auto").strip().lower()
+
+
+GEMINI_API_KEY = get_gemini_api_key()
+GEMINI_MODEL = get_gemini_model()
+LLM_PROVIDER = get_llm_provider()
+GEMINI_TIMEOUT_SECONDS = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "12.0"))
+GEMINI_MAX_RETRIES = int(os.getenv("GEMINI_MAX_RETRIES", "2"))
+
+# Configurable pricing estimate (USD per 1M tokens) — official Gemini 3.5 Flash-Lite global endpoint pricing
+GEMINI_INPUT_PRICE_PER_1M = float(os.getenv("GEMINI_INPUT_PRICE_PER_1M", "0.30"))
+GEMINI_OUTPUT_PRICE_PER_1M = float(os.getenv("GEMINI_OUTPUT_PRICE_PER_1M", "2.50"))
+
+# Server, Session & Security
 ALLOWED_ORIGINS = [
     o.strip()
     for o in os.getenv(
@@ -54,9 +68,13 @@ ALLOWED_ORIGINS = [
     if o.strip()
 ]
 RATE_LIMIT_REQUESTS_PER_MIN = int(os.getenv("RATE_LIMIT_REQUESTS_PER_MIN", "60"))
-MAX_AGENT_STEPS = int(os.getenv("MAX_AGENT_STEPS", "6"))
+MAX_AGENT_STEPS = int(os.getenv("MAX_AGENT_STEPS", "8"))
 APPROVAL_TTL_SECONDS = int(os.getenv("APPROVAL_TTL_SECONDS", "900"))
-APP_ENV = os.getenv("APP_ENV", "development").strip()
+SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "opsledger_session").strip()
+SESSION_TTL_SECONDS = int(os.getenv("SESSION_TTL_SECONDS", "86400"))  # 24 hours
+DEFAULT_SESSION_ID = "SES-DEFAULT-LOCAL"
+LEGACY_ARCHIVE_SESSION_ID = "SES-LEGACY-ARCHIVE"
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 
 # Chaos Mode
 CHAOS_ORDER_503 = "ORD-CHAOS-503"
@@ -65,7 +83,7 @@ CHAOS_MAX_RETRIES = int(os.getenv("CHAOS_MAX_RETRIES", "3"))
 CHAOS_BASE_BACKOFF_SECONDS = float(os.getenv("CHAOS_BASE_BACKOFF_SECONDS", "0.25"))
 
 # Policy-backed deterministic rule constants (mirror POL-ADD-10 / POL-TIR-07 / POL-REG-06 / POL-WAR-05)
-POLICY_RULES_VERSION = "2026-09-01.v2"
+POLICY_RULES_VERSION = "2026-09-01.v3"
 STANDARD_RETURN_WINDOW_DAYS = 30
 PREMIUM_RETURN_WINDOW_DAYS = 30
 ENTERPRISE_RETURN_WINDOW_DAYS = 45
@@ -90,3 +108,6 @@ POLICY_PRECEDENCE = {
     "POL-RET-02": 50,   # General Return Policy
     "POL-SHP-03": 50,   # Shipping and SLA Policy
 }
+
+# Permitted tool allowlist (LLM may only propose tools in this set)
+PERMITTED_TOOLS = frozenset({"order_lookup", "eligibility_engine", "policy_retrieval"})

@@ -12,7 +12,7 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8000 \
-    OPSL_DB_PATH=/data/opsledger.db
+    OPSL_DB_PATH=/tmp/opsledger.db
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt

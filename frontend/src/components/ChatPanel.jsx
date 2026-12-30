@@ -2,7 +2,6 @@ import React, { useEffect, useRef } from 'react';
 import { RefundBreakdownCard } from './RefundBreakdownCard.jsx';
 
 function renderInline(text) {
-  // Lightweight bold + inline code parser (safe React nodes, zero dangerouslySetInnerHTML)
   const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts.map((part, i) => {
     if (part.startsWith('**') && part.endsWith('**')) {
@@ -68,8 +67,9 @@ export function ChatPanel({
   onInputChange,
   onSend,
   onOpenApproval,
+  onWithdrawApproval,
+  withdrawBusy = false,
   onCiteClick,
-  activePendingApprovalId,
   roleView = 'staff',
   onSwitchToStaff,
 }) {
@@ -91,9 +91,9 @@ export function ChatPanel({
           <div className="empty-state">
             <h3>Welcome to OpsLedger Support Agent</h3>
             <p>
-              Ask about conflicting operational policies, look up any of the 31 seeded orders,
+              Ask about conflicting operational policies, check order/shipment status (read-only),
               simulate Chaos Mode failures, test prompt-injection defense, or try a multi-turn
-              refund workflow.
+              refund workflow inside your isolated anonymous session.
             </p>
             <div className="principle-banner">
               AI understands · Policies decide · Backend calculates · Human approves · DB guarantees once
@@ -104,6 +104,16 @@ export function ChatPanel({
             <div key={idx} className={`msg ${m.role}`}>
               <div className="msg-role">
                 {m.role === 'user' ? 'You' : 'OpsLedger Agent'}
+                {m.intent && m.role === 'assistant' && (
+                  <span className="badge badge-neutral" style={{ fontSize: 9.5 }}>
+                    {m.intent}
+                  </span>
+                )}
+                {m.read_only && m.role === 'assistant' && (
+                  <span className="badge badge-escalate" style={{ fontSize: 9 }}>
+                    read-only
+                  </span>
+                )}
                 {m.status && m.role === 'assistant' && (
                   <span className="badge badge-neutral" style={{ fontSize: 9.5 }}>
                     {m.status.replace(/_/g, ' ')}
@@ -122,7 +132,8 @@ export function ChatPanel({
 
                 {m.abstained && (
                   <div className="alert alert-warning">
-                    <strong>Honest Abstention ("I don&apos;t know"):</strong> Unsupported request escalated to human support.
+                    <strong>Honest Abstention (&ldquo;I don&apos;t know&rdquo;):</strong> Undocumented request
+                    escalated to human support{m.escalation ? ` (${m.escalation.escalation_id})` : ''}.
                   </div>
                 )}
 
@@ -151,14 +162,16 @@ export function ChatPanel({
                 {m.eligibility && (
                   <RefundBreakdownCard
                     eligibility={m.eligibility}
-                    approval={
-                      m.approval && m.approval.approval_id === activePendingApprovalId
-                        ? m.approval
-                        : m.approval && m.approval.status === 'pending'
-                          ? m.approval
-                          : null
+                    approval={m.approval || null}
+                    isEstimate={
+                      m.status === 'estimate_read_only' ||
+                      m.status === 'eligibility_checked' ||
+                      m.intent === 'REFUND_ESTIMATE' ||
+                      m.intent === 'REFUND_ELIGIBILITY_CHECK'
                     }
                     onOpenApproval={onOpenApproval}
+                    onWithdrawApproval={onWithdrawApproval}
+                    withdrawBusy={withdrawBusy}
                     onCiteClick={onCiteClick}
                     roleView={roleView}
                     onSwitchToStaff={onSwitchToStaff}
@@ -187,7 +200,7 @@ export function ChatPanel({
         {loading && (
           <div className="msg assistant">
             <div className="msg-bubble" style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#475569' }}>
-              <span className="spinner" /> Running retrieval, security scan, and deterministic eligibility tools…
+              <span className="spinner" /> Classifying intent, retrieving policies, and running deterministic tools…
             </div>
           </div>
         )}
@@ -197,7 +210,7 @@ export function ChatPanel({
       <form className="chat-composer" onSubmit={handleSubmit}>
         <input
           className="chat-input"
-          placeholder="Ask about a policy conflict, or enter an order ID (e.g., Refund ORD-1004, changed mind)…"
+          placeholder="Ask status (ORD-1002), policy conflict, or request a refund…"
           value={input}
           onChange={(e) => onInputChange(e.target.value)}
           disabled={loading}

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 
-export function DataTables({ orders, refunds, operations }) {
+export function DataTables({ orders, refunds, operations, escalations = [] }) {
   const [subTab, setSubTab] = useState('orders');
   const [query, setQuery] = useState('');
 
@@ -24,12 +24,12 @@ export function DataTables({ orders, refunds, operations }) {
 
   return (
     <div>
-      <div className="table-toolbar">
-        <div style={{ display: 'flex', gap: 4 }}>
+      <div className="table-toolbar" style={{ flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
           <button
             type="button"
             className={subTab === 'orders' ? 'btn-primary' : 'btn-secondary'}
-            style={{ width: 'auto', padding: '5px 10px', fontSize: 11.5 }}
+            style={{ width: 'auto', padding: '4px 8px', fontSize: 11 }}
             onClick={() => setSubTab('orders')}
           >
             Orders ({orders.length})
@@ -37,7 +37,7 @@ export function DataTables({ orders, refunds, operations }) {
           <button
             type="button"
             className={subTab === 'refunds' ? 'btn-primary' : 'btn-secondary'}
-            style={{ width: 'auto', padding: '5px 10px', fontSize: 11.5 }}
+            style={{ width: 'auto', padding: '4px 8px', fontSize: 11 }}
             onClick={() => setSubTab('refunds')}
           >
             Refunds ({refunds.length})
@@ -45,21 +45,33 @@ export function DataTables({ orders, refunds, operations }) {
           <button
             type="button"
             className={subTab === 'ops' ? 'btn-primary' : 'btn-secondary'}
-            style={{ width: 'auto', padding: '5px 10px', fontSize: 11.5 }}
+            style={{ width: 'auto', padding: '4px 8px', fontSize: 11 }}
             onClick={() => setSubTab('ops')}
           >
-            Ops Log ({operations.length})
+            Ops ({operations.length})
+          </button>
+          <button
+            type="button"
+            className={subTab === 'esc' ? 'btn-primary' : 'btn-secondary'}
+            style={{ width: 'auto', padding: '4px 8px', fontSize: 11 }}
+            onClick={() => setSubTab('esc')}
+          >
+            Escalations ({escalations.length})
           </button>
         </div>
         <span className="readonly-tag">Read-Only</span>
       </div>
 
-      {subTab !== 'ops' && (
+      {(subTab === 'orders' || subTab === 'refunds') && (
         <div style={{ marginBottom: 8 }}>
           <input
             className="search-input"
             style={{ width: '100%' }}
-            placeholder={subTab === 'orders' ? 'Filter by order ID, product, tier, status…' : 'Filter by refund ID, order ID, type…'}
+            placeholder={
+              subTab === 'orders'
+                ? 'Filter by order ID, product, tier, status…'
+                : 'Filter by refund ID, order ID, type…'
+            }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -68,16 +80,15 @@ export function DataTables({ orders, refunds, operations }) {
 
       {subTab === 'orders' && (
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table compact-table">
             <thead>
               <tr>
-                <th>Order ID</th>
-                <th>Product</th>
+                <th>Order</th>
+                <th>Product &amp; Reason</th>
                 <th>Tier</th>
                 <th>Total Paid</th>
                 <th>Delivery</th>
-                <th>Shipment</th>
-                <th>Refund</th>
+                <th>Ship / Refund</th>
               </tr>
             </thead>
             <tbody>
@@ -98,13 +109,13 @@ export function DataTables({ orders, refunds, operations }) {
                         <div style={{ fontSize: 9.5, color: '#be123c' }}>INJECTION</div>
                       ) : null}
                     </td>
-                    <td>
+                    <td style={{ minWidth: 130 }}>
                       <div style={{ fontWeight: 500 }}>{o.product_name}</div>
                       <div style={{ fontSize: 10.5, color: '#64748b' }}>
                         {o.region_code} · {o.return_reason} ({o.issue_verification_status})
                       </div>
                     </td>
-                    <td style={{ textTransform: 'capitalize' }}>
+                    <td style={{ textTransform: 'capitalize', whiteSpace: 'nowrap' }}>
                       {o.account_tier}
                       {o.fraud_flag ? <div style={{ fontSize: 9.5, color: '#be123c' }}>FRAUD FLAG</div> : null}
                     </td>
@@ -114,22 +125,23 @@ export function DataTables({ orders, refunds, operations }) {
                         <div style={{ fontSize: 10, color: '#64748b' }}>−{o.discount_formatted} disc</div>
                       )}
                     </td>
-                    <td className="mono">{o.delivery_charge_formatted}</td>
-                    <td>
-                      <span className="badge badge-neutral">{o.shipment_status}</span>
-                    </td>
-                    <td>
-                      <span
-                        className={`badge ${
-                          o.refund_status === 'refunded'
-                            ? 'badge-full'
-                            : o.refund_status === 'pending_review'
-                              ? 'badge-partial'
-                              : 'badge-neutral'
-                        }`}
-                      >
-                        {o.refund_status}
-                      </span>
+                    <td className="mono" style={{ whiteSpace: 'nowrap' }}>{o.delivery_charge_formatted}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3, alignItems: 'flex-start' }}>
+                        <span className="badge badge-neutral" style={{ fontSize: 9.5 }}>{o.shipment_status}</span>
+                        <span
+                          className={`badge ${
+                            o.refund_status === 'refunded'
+                              ? 'badge-full'
+                              : o.refund_status === 'pending_review'
+                                ? 'badge-partial'
+                                : 'badge-neutral'
+                          }`}
+                          style={{ fontSize: 9.5 }}
+                        >
+                          {o.refund_status}
+                        </span>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -141,17 +153,17 @@ export function DataTables({ orders, refunds, operations }) {
 
       {subTab === 'refunds' && (
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table compact-table">
             <thead>
               <tr>
                 <th>Refund ID</th>
-                <th>Order ID</th>
+                <th>Order</th>
                 <th>Paid</th>
-                <th>Deductions</th>
+                <th>Ded.</th>
                 <th>Refunded</th>
                 <th>Type</th>
                 <th>Status</th>
-                <th>Timestamp</th>
+                <th>Time</th>
               </tr>
             </thead>
             <tbody>
@@ -172,7 +184,7 @@ export function DataTables({ orders, refunds, operations }) {
                     </span>
                   </td>
                   <td><span className="badge badge-full">{r.refund_status}</span></td>
-                  <td className="mono" style={{ fontSize: 10.5, whiteSpace: 'nowrap' }}>
+                  <td className="mono" style={{ fontSize: 10, whiteSpace: 'nowrap' }}>
                     {r.created_at.replace('T', ' ').slice(0, 19)}
                   </td>
                 </tr>
@@ -184,22 +196,22 @@ export function DataTables({ orders, refunds, operations }) {
 
       {subTab === 'ops' && (
         <div className="table-wrap">
-          <table className="data-table">
+          <table className="data-table compact-table">
             <thead>
               <tr>
                 <th>Order</th>
-                <th>Operation</th>
+                <th>Op</th>
                 <th>Status</th>
-                <th>Attempts</th>
-                <th>Idempotency Key</th>
-                <th>Time</th>
+                <th>Tries</th>
+                <th>ms</th>
+                <th>Key</th>
               </tr>
             </thead>
             <tbody>
               {operations.length === 0 ? (
                 <tr>
                   <td colSpan={6} style={{ textAlign: 'center', color: '#64748b', padding: 14 }}>
-                    No refund execution operations logged yet.
+                    No refund execution operations logged yet in this session.
                   </td>
                 </tr>
               ) : (
@@ -221,10 +233,43 @@ export function DataTables({ orders, refunds, operations }) {
                       </span>
                     </td>
                     <td className="mono">{op.attempts}</td>
+                    <td className="mono">{op.duration_ms ?? '—'}</td>
                     <td className="mono" style={{ fontSize: 10 }}>{op.idempotency_key}</td>
-                    <td className="mono" style={{ fontSize: 10, whiteSpace: 'nowrap' }}>
-                      {op.created_at.replace('T', ' ').slice(0, 19)}
-                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {subTab === 'esc' && (
+        <div className="table-wrap">
+          <table className="data-table compact-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Category</th>
+                <th>Order</th>
+                <th>Summary</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {escalations.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', color: '#64748b', padding: 14 }}>
+                    No escalations recorded yet in this session.
+                  </td>
+                </tr>
+              ) : (
+                escalations.map((esc) => (
+                  <tr key={esc.escalation_id}>
+                    <td className="mono" style={{ fontWeight: 600 }}>{esc.escalation_id}</td>
+                    <td>{esc.category}</td>
+                    <td className="mono">{esc.order_id || '—'}</td>
+                    <td style={{ fontSize: 11 }}>{esc.summary}</td>
+                    <td><span className="badge badge-escalate">{esc.status}</span></td>
                   </tr>
                 ))
               )}

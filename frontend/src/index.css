@@ -728,11 +728,20 @@ pre.json-view {
   border-radius: 3px;
 }
 
-/* Responsive */
+/* Responsive (14-inch laptops & mobile) */
+.compact-table th,
+.compact-table td {
+  padding: 5px 6px;
+  font-size: 11px;
+}
+@media (max-width: 1400px) {
+  .workspace { grid-template-columns: 205px minmax(360px, 1.2fr) minmax(380px, 1.05fr); }
+}
 @media (max-width: 1120px) {
-  .workspace { grid-template-columns: 1fr; overflow-y: auto; }
+  .workspace,
+  .workspace.customer-mode { grid-template-columns: 1fr; overflow-y: auto; }
   .app-shell { height: auto; min-height: 100vh; overflow: auto; }
   .sidebar { max-height: 220px; border-right: none; border-bottom: 1px solid var(--border); }
-  .chat-column { border-right: none; border-bottom: 1px solid var(--border); min-height: 520px; }
+  .chat-column { border-right: none; border-bottom: 1px solid var(--border); min-height: 500px; }
   .inspector { min-height: 460px; }
 }

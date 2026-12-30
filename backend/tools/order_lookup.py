@@ -1,13 +1,14 @@
-"""Tool 1: Order Lookup.
+"""Tool 1: Session-Isolated Order Lookup.
 
-Fetches order, account, shipment, and existing refund details from SQLite using
-strictly parameterized queries. Labels customer_notes explicitly as untrusted data.
+Fetches order, account, shipment, and existing refund details from SQLite strictly
+scoped to the caller's `session_id` using parameterized queries.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from backend.config import DEFAULT_SESSION_ID
 from backend.database.db import get_connection
 from backend.tools.schemas import (
     ExistingRefundRecord,
@@ -17,8 +18,12 @@ from backend.tools.schemas import (
 )
 
 
-def lookup_order(inp: OrderLookupInput, db_path: Path | None = None) -> OrderLookupOutput:
-    """Look up a single order by validated order_id."""
+def lookup_order(
+    inp: OrderLookupInput,
+    db_path: Path | None = None,
+    session_id: str = DEFAULT_SESSION_ID,
+) -> OrderLookupOutput:
+    """Look up a single order by validated order_id within `session_id`."""
     conn = get_connection(db_path)
     try:
         row = conn.execute(
@@ -32,11 +37,13 @@ def lookup_order(inp: OrderLookupInput, db_path: Path | None = None) -> OrderLoo
                 s.tracking_number,
                 s.carrier
             FROM orders o
-            JOIN accounts a ON a.account_id = o.account_id
-            LEFT JOIN shipments s ON s.order_id = o.order_id
-            WHERE o.order_id = ?
+            JOIN accounts a
+              ON a.session_id = o.session_id AND a.account_id = o.account_id
+            LEFT JOIN shipments s
+              ON s.session_id = o.session_id AND s.order_id = o.order_id
+            WHERE o.session_id = ? AND o.order_id = ?
             """,
-            (inp.order_id,),
+            (session_id, inp.order_id),
         ).fetchone()
 
         if row is None:
@@ -52,9 +59,9 @@ def lookup_order(inp: OrderLookupInput, db_path: Path | None = None) -> OrderLoo
                    total_deductions_paise, final_refund_paise, refund_type,
                    refund_status, reason, created_at
             FROM refunds
-            WHERE order_id = ?
+            WHERE session_id = ? AND order_id = ?
             """,
-            (inp.order_id,),
+            (session_id, inp.order_id),
         ).fetchone()
 
         existing_refund = (

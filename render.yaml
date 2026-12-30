@@ -1,5 +1,9 @@
-# Render Blueprint for single-service OpsLedger deployment
-# Persistent disk keeps SQLite refund history intact across restarts.
+# Render Blueprint for zero-cost OpsLedger deployment (free tier compatible!)
+# NOTE: Render's Free plan ($0/mo) does NOT support persistent disks, so no `disk:`
+# block is declared here. SQLite runs cleanly in /tmp/opsledger.db during uptime and
+# auto-reseeds the 31 orders per isolated session on spin-up/redeploy.
+# For cross-restart persistence at $0, attach a free managed PostgreSQL database
+# (e.g., Neon/Supabase) or upgrade to Render Starter ($7/mo) with a persistent disk.
 services:
   - type: web
     name: opsledger
@@ -13,17 +17,17 @@ services:
       - key: LLM_PROVIDER
         value: auto
       - key: GEMINI_MODEL
-        value: gemini-2.0-flash
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_INPUT_PRICE_PER_1M
+        value: "0.30"
+      - key: GEMINI_OUTPUT_PRICE_PER_1M
+        value: "2.50"
       - key: OPSL_DB_PATH
-        value: /data/opsledger.db
+        value: /tmp/opsledger.db
       - key: RATE_LIMIT_REQUESTS_PER_MIN
         value: "60"
       - key: MAX_AGENT_STEPS
-        value: "6"
-      # Set GEMINI_API_KEY securely in the Render Dashboard (sync: false)
+        value: "8"
+      # Optional: set GEMINI_API_KEY securely in the Render Dashboard (sync: false)
       - key: GEMINI_API_KEY
         sync: false
-    disk:
-      name: opsledger-data
-      mountPath: /data
-      sizeGB: 1

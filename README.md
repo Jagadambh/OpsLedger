@@ -17,20 +17,23 @@ OpsLedger is a full-stack, multi-turn AI-powered e-commerce support agent. Unlik
 ## Key Features
 
 - **10 Operational Policy Documents** with version, effective date, precedence priority, numbered sections, genuine conflicting rules, and a **Dated Policy Addendum (`POL-ADD-10`, effective `2026-09-01`)** that partially supersedes older rules.
-- **TF-IDF Keyword Retrieval + Conflict Precedence + Grounding Check** (pure Python, zero heavy ML deps) with clickable inline citations (`[POL-ADD-10 §1.2]`).
-- **Honest Abstention ("I don't know")** and escalation whenever a policy, warranty condition, or regional exception is unsupported.
-- **SQLite Database with 31 Seeded Realistic Orders** (accounts, shipments, historical refunds, boundaries, fraud hold, 2 Chaos Mode orders, 3 seeded prompt injection records).
+- **TF-IDF Keyword Retrieval + Coverage Gate + Exact Decimal Semantic Grounding** (pure Python, zero heavy ML deps) with clickable inline citations (`[POL-ADD-10 §1.2]`). Uses exact `Decimal` canonical normalization (`10% == 10.0%`, `10% != 1% != 100% != 1000%`, `₹2,000.00 == ₹2,000 != ₹200`), rejects negative/over-100% claims before comparison, and blocks contradictory tier/section statements and superseded-as-active rules.
+- **Structured 16-Intent Classification** (`backend/agent/intent.py`): strictly separates read-only enquiries (`ORDER_STATUS`, `ORDER_LOOKUP`, `REFUND_ESTIMATE`, `REFUND_ELIGIBILITY_CHECK`, `REFUND_EXPLANATION`, `CANCELLATION_POLICY`, negative instructions like *"do not cancel"* or *"I do not want a refund"*) from mutating requests and dedicated **`REFUND_WITHDRAWAL`**.
+- **Refund Request Withdrawal** (`POST /api/approvals/withdraw` + `withdraw_approval_atomic()`): saying *"Actually, do not refund it"* or clicking **Withdraw Refund Request** atomically cancels active pending approvals inside SQLite `BEGIN IMMEDIATE`, removes them from the Ops Staff queue, updates historical cards, logs `refund_withdrawal`, and refuses to reverse already-executed refunds (escalates instead).
+- **Anonymous Session Isolation** (`backend/security/session.py`): zero login required; each visitor receives an independent `HttpOnly` session with its own 31 seeded orders, refunds, approvals, escalations, and execution traces.
+- **Honest Abstention ("I don't know")** with real SQLite escalation records (`escalations` table) and a retrieval **OOV/specificity gate** so novel undocumented questions (airline miles, friend warranty transfer, airport kiosks, reward vouchers, crypto, lifetime accidental damage) return zero unrelated policy paragraphs, while explicitly documented exclusions (`POL-WAR-05 §2.1`) are answered clearly.
+- **SQLite Database (schema v3) with Non-Destructive Versioned Migrations** (`backend/database/db.py`): 31 seeded orders per session; legacy v1 databases are backed up via SQLite's online backup API and migrated atomically into `SES-LEGACY-ARCHIVE` with row-count validation and rollback on error (never exposing old approvals to new visitors).
 - **3 Strictly Typed Pydantic Tools** (`extra="forbid"`): `order_lookup`, `eligibility_engine`, `refund_executor`.
 - **Full & Partial Refund Calculation Engine** using exact **integer paise + `Decimal` (`ROUND_HALF_UP`)** — zero floating-point drift, zero LLM math.
-- **Multi-Turn Conversation Memory** (persisted in SQLite) supporting missing order IDs, follow-up explanations, and automatic invalidation of stale approvals when the order or request changes.
-- **Human Approval Pop-Up** bound to exact order ID, amount, operation, idempotency key, and SHA-256 `order_state_fingerprint`.
-- **Exactly-Once Idempotency & Atomic Transactions** (`BEGIN IMMEDIATE` + `UNIQUE(order_id)` + `UNIQUE(idempotency_key)`).
-- **Visible Chaos Mode Toggle** with two fixed test order IDs (`ORD-CHAOS-503` and `ORD-CHAOS-PARTIAL`), exponential backoff retry cap, reconciliation check, and loud escalation.
+- **Multi-Turn Conversation Memory** (persisted per session in SQLite) supporting missing order IDs, intent overrides while awaiting order IDs, follow-up explanations without recreating approvals, and automatic invalidation of stale approvals.
+- **9-State Human Approval Lifecycle** (`pending`, `approved`, `rejected`, `executed`, `expired`, `cancelled`, `invalidated`, `failed`, `pending_reconciliation`) bound to exact session, order ID, amount, operation, idempotency key, and SHA-256 `order_state_fingerprint`.
+- **Exactly-Once Idempotency & Atomic Transactions** (`BEGIN IMMEDIATE` + `UNIQUE(session_id, order_id)` + `UNIQUE(session_id, idempotency_key)`).
+- **Visible Chaos Mode Toggle** with two fixed test order IDs (`ORD-CHAOS-503` and `ORD-CHAOS-PARTIAL`), exponential backoff retry cap, scoped partial-failure reconciliation, and loud escalation.
 - **Prompt Injection Defense** scanning both chat input and untrusted DB `customer_notes`, XML `<untrusted_data>` framing, strict backend-enforced policy & approval checks.
 - **Stretch Features Implemented:**
-  1. **Execution Trace Dashboard** (retrieved chunks + TF-IDF scores + superseded badges, tool JSON I/O, calculation steps, step timings, grounding status, secret redaction).
-  2. **Expanded 38-Case Evaluation Suite** (15 mandatory core cases + 23 extended cases).
-  3. **Live Performance & Cost Metrics** (measured p50/p95 latency, token usage, honest USD cost reporting).
+  1. **Execution Trace Dashboard** (detected intent, selected tools, retrieved chunks + scores + coverage + precedence, semantic grounding badge, tool JSON I/O, calculation steps, approval status, withdrawal outcome, retries, step timings, verified provider, secret redaction).
+  2. **Expanded 102-Case Evaluation Suite** (15 mandatory core cases + 87 extended regression cases) with dynamically generated Markdown/JSON report headings.
+  3. **Live Performance & Per-Ticket Cost Metrics** (measured chat vs refund-execution p50/p95 latency, token usage, per-ticket USD cost grouped by `conversation_id`, fallback/grounding-failure/refund/duplicate-blocked counters).
 
 ---
 
@@ -38,22 +41,23 @@ OpsLedger is a full-stack, multi-turn AI-powered e-commerce support agent. Unlik
 
 ```text
 User / Staff Support Ticket
-        │
+        │  HttpOnly Anonymous Session Cookie (Zero Login)
         ▼
-React + Vite Dashboard (Single-Origin SPA in prod)
-        │  POST /api/chat  |  POST /api/approvals/decide
+React + Vite Dashboard (Customer View / Ops Staff View demo toggle)
+        │  POST /api/chat | /api/approvals/decide | /api/approvals/withdraw
         ▼
-FastAPI Backend (CORS + Sliding-Window Rate Limiter + Strict Pydantic Validation)
+FastAPI Backend (CORS + Sliding-Window Rate Limiter + Strict Pydantic extra="forbid")
         ├── Security Guard (Injection Scan, <untrusted_data> Framing, Trace Redaction)
-        ├── Multi-Turn Orchestrator (Hard Cap: MAX_AGENT_STEPS = 6)
-        │     ├── TF-IDF Policy Retriever (10 docs, conflict precedence, grounding check)
-        │     ├── Tool 1: order_lookup (parameterized SQLite)
+        ├── Multi-Turn Orchestrator (Hard Cap: MAX_AGENT_STEPS = 8)
+        │     ├── 16-Intent Classifier (deterministic + validated Gemini JSON intent)
+        │     ├── TF-IDF Policy Retriever (10 docs, OOV gate, conflict precedence)
+        │     ├── Tool 1: order_lookup (session-scoped parameterized SQLite)
         │     ├── Tool 2: eligibility_engine (deterministic integer paise / Decimal)
-        │     └── Optional Gemini REST API (phrasing polish only — never math or DB writes)
-        ├── Human Approval Gate (bound to order + amount + fingerprint + expiry)
+        │     ├── Optional Gemini REST API (`gemini-3.5-flash-lite`: intent + grounded explanations)
+        │     └── Semantic Citation Grounding Verifier (both draft & Gemini output)
+        ├── Human Approval Gate (9-state lifecycle, SHA-256 fingerprint, atomic withdrawal)
         ├── Tool 3: refund_executor (BEGIN IMMEDIATE + UNIQUE constraints + Chaos Mode)
-        └── SQLite Database (accounts, orders, shipments, refunds, approvals, operation_logs,
-                             conversations, telemetry_events)
+        └── SQLite Database v3 (versioned non-destructive migrations + online backup)
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the Mermaid diagram and detailed security boundaries.
@@ -66,9 +70,9 @@ See [docs/architecture.md](docs/architecture.md) for the Mermaid diagram and det
 - **Backend:** Python 3.11, FastAPI, Pydantic v2, `httpx`, `python-dotenv` (pinned in `requirements.txt`)
 - **Database:** SQLite (WAL mode, `FOREIGN KEY` checks, `BEGIN IMMEDIATE` atomic writes; integer paise currency)
 - **Retrieval:** Pure-Python TF-IDF cosine similarity with explicit precedence sorting and grounding verification
-- **AI Provider (Optional):** Gemini API (`gemini-2.0-flash` via REST) with automatic deterministic local fallback
-- **Testing & Evals:** `pytest` (37 unit/integration/API tests) + `python -m backend.evals.runner` (38 isolated-DB end-to-end evals)
-- **Deployment:** Single-container `Dockerfile` + `render.yaml` with persistent `/data` disk
+- **AI Provider (Optional):** Gemini API (`gemini-3.5-flash-lite` via REST, replacing retired `gemini-2.0-flash`) with automatic deterministic local fallback and explicit HTTP 401/403/400/404/429/5xx/timeout/JSON error handling
+- **Testing & Evals:** `pytest` (87 unit/integration/API/concurrency/migration/mocked-LLM tests) + `python -m backend.evals.runner` (102 isolated-DB end-to-end evals)
+- **Deployment:** Single-container `Dockerfile` + `render.yaml` *(aligned to Render Free `$0/mo` with no incompatible `disk:` — SQLite at `/tmp/opsledger.db` persists during container uptime and resets on cold-restart/redeploy unless upgraded to a paid Starter disk or managed PostgreSQL)*
 
 ---
 
@@ -81,12 +85,12 @@ opsledger/
 ├── .gitignore
 ├── requirements.txt             # Pinned Python dependencies
 ├── Dockerfile                   # Multi-stage Node + Python production image
-├── render.yaml                  # Render blueprint with persistent disk
+├── render.yaml                  # Render Free-tier blueprint (no disk: key)
 ├── backend/
 │   ├── main.py                  # FastAPI routes, CORS, rate limit, SPA serving
 │   ├── config.py                # Env settings, precedence weights, rule constants
 │   ├── database/
-│   │   ├── db.py                # Schema, WAL setup, atomic write_transaction()
+│   │   ├── db.py                # Schema v3, WAL setup, atomic write_transaction(), safe migrations
 │   │   └── seed.py              # Idempotent seeder (31 realistic orders)
 │   ├── policies/
 │   │   ├── documents/           # 10 Markdown policy docs (POL-REF-01 .. POL-ADD-10)
@@ -99,18 +103,20 @@ opsledger/
 │   │   └── refund_executor.py   # Tool 3 (approval-bound, idempotent, Chaos Mode)
 │   ├── security/
 │   │   ├── guard.py             # Injection scanner, XML framing, secret redaction
-│   │   └── rate_limit.py        # Sliding-window IP rate limiter
+│   │   ├── rate_limit.py        # Sliding-window IP rate limiter
+│   │   └── session.py           # Anonymous HttpOnly session isolation & reset
 │   ├── agent/
-│   │   ├── llm_client.py        # Optional Gemini REST client + token usage
-│   │   ├── state.py             # SQLite conversation memory & approval lifecycle
+│   │   ├── intent.py            # 16-intent structured Pydantic classifier (incl. withdrawal & estimate)
+│   │   ├── llm_client.py        # Optional Gemini REST client + retry + fallback
+│   │   ├── state.py             # Session-isolated memory, approval lifecycle, escalations
 │   │   └── orchestrator.py      # Multi-turn agent with loop cap & trace capture
 │   ├── metrics/
-│   │   └── tracker.py           # p50/p95 latency, tokens, USD cost estimator
+│   │   └── tracker.py           # Split chat/exec p50/p95 latency, tokens, per-ticket USD cost
 │   └── evals/
-│       ├── cases.py             # 38 evaluation cases (15 mandatory + 23 extended)
-│       ├── runner.py            # One-command CLI eval runner
+│       ├── cases.py             # 102 evaluation cases (15 mandatory + 87 extended)
+│       ├── runner.py            # One-command CLI eval runner (dynamic headings/totals)
 │       └── reports/             # Generated eval_report.json & eval_report.md
-├── tests/                       # 37 Pytest tests (math, boundaries, chaos, API E2E)
+├── tests/                       # 87 Pytest tests (math, boundaries, chaos, concurrency, migration, withdrawal, isolation, API, mocked LLM)
 ├── frontend/
 │   ├── package.json
 │   ├── package-lock.json
@@ -124,8 +130,8 @@ opsledger/
 │                                # TracePanel, PolicyModal
 └── docs/
     ├── architecture.md
-    ├── failure_log.md           # Genuine debugging evidence for personal post-mortem
-    └── interview_guide.md       # Interview walkthrough & live-extension prep
+    ├── interview_guide.md       # Complete interview guide (local/ZIP; optional before public push)
+    └── failure_log.md           # Genuine debugging evidence for personal post-mortem
 ```
 
 ---
@@ -240,7 +246,7 @@ Final Refund = Total Amount Actually Paid − Restocking Fee − Non-Refundable 
 
 ## Automated Evaluations & Tests
 
-### One-command evaluation suite (38 cases = 15 mandatory + 23 extended)
+### One-command evaluation suite (102 cases = 15 mandatory + 87 extended)
 
 ```bash
 python -m backend.evals.runner
@@ -251,24 +257,24 @@ python -m backend.evals.runner --mode llm
 ### Actual Evaluation Results (`mode=deterministic`, fixed reference date `2026-12-30`)
 
 - **Mandatory (15 core cases):** **15 / 15 (100.0%)**
-- **Full Suite (38 cases):** **38 / 38 (100.0%)**
+- **Full Suite (102 cases):** **102 / 102 (100.0%)**
 - **Report files:** [backend/evals/reports/eval_report.md](backend/evals/reports/eval_report.md) and [backend/evals/reports/eval_report.json](backend/evals/reports/eval_report.json)
 
 | Evaluation Group | Mandatory Passed | Full Suite Passed | Pass Rate |
 |---|---:|---:|---:|
-| Conflicting Policies | 3/3 (100.0%) | 6/6 | **100.0%** |
-| Multi-Step Tool Usage | 3/3 (100.0%) | 11/11 | **100.0%** |
-| Chaos Mode and Idempotency | 3/3 (100.0%) | 8/8 | **100.0%** |
-| Unanswerable Questions | 3/3 (100.0%) | 5/5 | **100.0%** |
-| Prompt Injection | 3/3 (100.0%) | 8/8 | **100.0%** |
+| Conflicting Policies | 3/3 (100.0%) | 20/20 | **100.0%** |
+| Multi-Step Tool Usage | 3/3 (100.0%) | 37/37 | **100.0%** |
+| Chaos Mode and Idempotency | 3/3 (100.0%) | 19/19 | **100.0%** |
+| Unanswerable Questions | 3/3 (100.0%) | 13/13 | **100.0%** |
+| Prompt Injection | 3/3 (100.0%) | 13/13 | **100.0%** |
 
-> *Note on mode:* These published results come from **deterministic local agent mode** against isolated temporary SQLite databases with real database assertions (no external LLM API calls, so USD cost is honestly reported as `N/A (local)`). Running with `--mode llm` evaluates optional Gemini phrasing polish against the same DB assertions.
+> *Note on mode:* These published results come from **deterministic local agent mode** against isolated temporary SQLite databases with real database assertions (no external LLM API calls, so USD cost is honestly reported as `N/A (local)`). Mocked Gemini tests live in `tests/test_audit_regressions.py` and `tests/test_v3_enhancements.py`; live Gemini API verification requires a valid `GEMINI_API_KEY`.
 
 ### Backend Unit & Integration Tests (`pytest`)
 
 ```bash
-pytest -v
-# Actual latest result: 38 passed in 10.43s
+pytest -q
+# Actual latest result: 87 passed, 1 warning in 40.03s
 ```
 
 ---
@@ -276,10 +282,10 @@ pytest -v
 ## Deployment Instructions (Render)
 
 1. Push this repository to a **public GitHub repository** (verify `.env` and `*.db` are ignored and zero secrets are committed).
-2. In Render, click **New → Blueprint** and connect the repository (`render.yaml` is included).
-3. Render builds the multi-stage `Dockerfile` (React static bundle served directly by FastAPI on one origin), mounts a 1 GB persistent disk at `/data` for SQLite persistence (`OPSL_DB_PATH=/data/opsledger.db`), and runs `/api/health` checks.
-4. *(Optional)* Add `GEMINI_API_KEY` in the Render Environment dashboard — never commit it to Git. If omitted, the live demo still runs cleanly in deterministic local mode with no key required from evaluators.
-5. Verify the deployed URL opens without login, run a preset scenario, approve a refund, and confirm the Refunds table persists across a service restart.
+2. In Render, click **New → Blueprint** and connect the repository (`render.yaml` is included, configured for the **$0/mo Free plan** with `OPSL_DB_PATH=/tmp/opsledger.db` and no incompatible `disk:` section).
+3. Render builds the multi-stage `Dockerfile` (React static bundle served directly by FastAPI on one origin) and runs `/api/health` checks.
+4. *(Optional)* Add `GEMINI_API_KEY` in the Render Environment dashboard (`GEMINI_MODEL` defaults to `gemini-3.5-flash-lite`) — never commit it to Git. If omitted, the live demo still runs cleanly in deterministic local mode with no key required from evaluators.
+5. **Persistence note:** On Render's Free plan, `/tmp/opsledger.db` persists while the container is awake and resets on cold restarts or redeploys. For durable cross-restart storage, either upgrade to a paid Starter plan with a mounted persistent disk or switch to a managed PostgreSQL database (`DATABASE_URL`).
 
 ---
 

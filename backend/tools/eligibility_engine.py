@@ -13,6 +13,7 @@ from datetime import date
 from pathlib import Path
 
 from backend.config import (
+    DEFAULT_SESSION_ID,
     ELECTRONICS_WARRANTY_DAYS,
     ENTERPRISE_RETURN_WINDOW_DAYS,
     FRAUD_VELOCITY_THRESHOLD,
@@ -75,9 +76,14 @@ def evaluate_eligibility(
     inp: EligibilityInput,
     db_path: Path | None = None,
     reference_date: date | None = None,
+    session_id: str = DEFAULT_SESSION_ID,
 ) -> EligibilityOutput:
     """Evaluate refund eligibility and calculate exact deductions deterministically."""
-    lookup = lookup_order(OrderLookupInput(order_id=inp.order_id), db_path=db_path)
+    lookup = lookup_order(
+        OrderLookupInput(order_id=inp.order_id),
+        db_path=db_path,
+        session_id=session_id,
+    )
     if not lookup.found or lookup.order is None:
         raise ValueError(lookup.error or f"Order {inp.order_id} not found.")
 

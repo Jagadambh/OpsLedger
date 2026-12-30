@@ -2,6 +2,7 @@ const API_BASE = import.meta.env.VITE_API_BASE || '';
 
 async function request(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
+    credentials: 'include', // Send & receive HttpOnly anonymous session cookie
     headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
   });
@@ -20,6 +21,12 @@ async function request(path, options = {}) {
 
 export const api = {
   health: () => request('/api/health'),
+  getSession: () => request('/api/session'),
+  resetSession: () =>
+    request('/api/session/reset', {
+      method: 'POST',
+      body: JSON.stringify({ confirm: true }),
+    }),
   sendChat: (message, conversationId, chaosMode) =>
     request('/api/chat', {
       method: 'POST',
@@ -40,9 +47,20 @@ export const api = {
         expected_refund_paise: expectedRefundPaise ?? null,
       }),
     }),
+  withdrawApproval: ({ approvalId, conversationId, orderId, reason }) =>
+    request('/api/approvals/withdraw', {
+      method: 'POST',
+      body: JSON.stringify({
+        approval_id: approvalId || null,
+        conversation_id: conversationId || null,
+        order_id: orderId || null,
+        reason: reason || 'Withdrawn by customer via UI',
+      }),
+    }),
   getOrders: () => request('/api/orders'),
   getRefunds: () => request('/api/refunds'),
   getOperations: () => request('/api/operations'),
+  getEscalations: () => request('/api/escalations'),
   getPendingApprovals: () => request('/api/approvals/pending'),
   getConversations: () => request('/api/conversations'),
   getConversation: (id) => request(`/api/conversations/${encodeURIComponent(id)}`),
