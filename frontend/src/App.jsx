@@ -412,17 +412,7 @@ export default function App() {
                           </button>
                           <button
                             type="button"
-                            className="btn-secondary"
-                            disabled={withdrawBusy}
-                            style={{ fontSize: 11.5, color: '#be123c', borderColor: '#fda4af' }}
-                            onClick={() => handleWithdrawApproval(apr)}
-                          >
-                            {withdrawBusy ? 'Withdrawing…' : 'Withdraw'}
-                          </button>
-                          <button
-                            type="button"
                             className="btn-primary"
-                            disabled={withdrawBusy}
                             style={{ width: 'auto', fontSize: 11.5 }}
                             onClick={() => setModalApproval(apr)}
                           >

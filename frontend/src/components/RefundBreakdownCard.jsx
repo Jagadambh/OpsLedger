@@ -206,17 +206,6 @@ export function RefundBreakdownCard({
             <span className="mono" style={{ fontSize: 10.5, color: '#64748b', marginRight: 'auto' }}>
               {statusInfo ? statusInfo.label : 'Pending'} · {approval.approval_id}
             </span>
-            {onWithdrawApproval && (
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={withdrawBusy}
-                style={{ fontSize: 11.5, color: '#be123c', borderColor: '#fda4af' }}
-                onClick={() => onWithdrawApproval(approval)}
-              >
-                {withdrawBusy ? 'Withdrawing…' : 'Withdraw Request'}
-              </button>
-            )}
             <button
               type="button"
               className="btn-primary"
