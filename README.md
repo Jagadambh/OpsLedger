@@ -9,7 +9,7 @@ OpsLedger is a full-stack, multi-turn AI-powered e-commerce support agent. Unlik
 ## Live Demo & Repository
 
 - **GitHub Repository:** https://github.com/Jagadambh/OpsLedger.git
-- **Live Application:** `[Add verified public deployment URL once deployed]`
+- **Live Application:** https://opsledger-tqnk.onrender.com
 - **No login and no evaluator API key required:** When `GEMINI_API_KEY` is unset, OpsLedger automatically runs in deterministic local mode so every workflow, preset, tool, and Chaos Mode scenario works out of the box.
 
 ---
